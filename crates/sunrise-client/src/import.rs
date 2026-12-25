@@ -216,7 +216,11 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
         }
     }
     drop(archive);
-    if resources == 0 {
+    // The adapter is deliberately bound to the tested Fabric release, not its display name.
+    let fingerprint = hash(path)?;
+    let stackable = id == "stackable" && version == "2.1.1"
+        && fingerprint == "dae44e5c41e8f50342da068a8ff913761012ad0bbfaf9994a8c9dcd15f6feebeef9ae10a6d8274f94eb32e56777656d546fc3d5d9d2e86d4f9fe433ca114f1e0";
+    if resources == 0 && !stackable {
         return Err(io::Error::other(format!("{id}: no assets/data. Java and Mixins need a port.")));
     }
 
@@ -226,6 +230,7 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
     fs::create_dir_all(&mods)?;
     let bridge = format!("fabric_{}_{}", id.replace('-', "_").chars().take(48).collect::<String>(),
                          &format!("{:x}", Sha256::digest(id.as_bytes()))[..8]);
+    let bridge = if stackable { "stackable_bridge".to_owned() } else { bridge };
     let target = mods.join(format!("{bridge}.smod"));
     if target.try_exists()? {
         return Err(io::Error::other(format!("{id}: resource bridge already installed")));
@@ -242,13 +247,31 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
             digest.update(&buf[..count]);
         }
     }
-    let reference = JarRef::new(id.to_owned(), version.to_owned(), hash(path)?)
+    let reference = JarRef::new(id.to_owned(), version.to_owned(), fingerprint)
         .map_err(io::Error::other)?;
     let cached = reference.cache_path(&store);
     let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
     writer.start_file("sunrise-mod.toml", zip::write::SimpleFileOptions::default())
         .map_err(io::Error::other)?;
+    if stackable {
+        writer.write_all(br#"id = "stackable_bridge"
+name = "Stackable Bridge 1024"
+version = "0.3.0"
+description = "Experimental local stacks. Test on a new world. No Java execution."
+side = "both"
+api = "0.2"
+capabilities = ["registries"]
+"#)?;
+        // A registry marker follows the world's content selection and never checks disk per tick.
+        writer.start_file("data/stackable_bridge/sunrise/item/stack_rule.json",
+            zip::write::SimpleFileOptions::default()).map_err(io::Error::other)?;
+        writer.write_all(br#"{"template":"minecraft:stick","max_stack_size":1}"#)?;
+        writer.start_file("assets/stackable_bridge/items/stack_rule.json",
+            zip::write::SimpleFileOptions::default()).map_err(io::Error::other)?;
+        writer.write_all(br#"{"model":{"type":"minecraft:model","model":"minecraft:item/stick"}}"#)?;
+    } else {
     writeln!(writer, "id = \"{bridge}\"\nname = \"{id} (resources only)\"\nversion = \"0.2.0\"\nside = \"both\"\napi = \"0.2\"\ncapabilities = [\"registries\"]\n\n[[jar]]\nid = \"{id}\"\nversion = \"{version}\"\nsha512 = \"{}\"", reference.sha512())?;
+    }
     let bytes = writer.finish().map_err(io::Error::other)?.into_inner();
     let mut check = zip::ZipArchive::new(io::Cursor::new(&bytes)).map_err(io::Error::other)?;
     sunrise_mod_package::Package::read_zip(&mut check).map_err(io::Error::other)?;
@@ -278,7 +301,7 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
     result?;
     Ok(Installed {
         kind: Kind::Mod,
-        message: format!("{id}: {resources} assets/data files only. No Java or Mixins. Options > Mods"),
+        message: if stackable { "Stackable Bridge 1024: enable in a new world under Mods & Data Packs".into() } else { format!("{id}: {resources} assets/data files only. No Java or Mixins. Options > Mods") },
         path: Some(target),
     })
 }
