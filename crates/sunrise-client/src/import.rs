@@ -168,6 +168,31 @@ pub struct Installed {
     pub path: Option<PathBuf>,
 }
 
+/// Fabric identifiers are also written into TOML and used in generated paths.
+/// Accept only Fabric's identifier alphabet before doing either.
+fn fabric_identity(meta: &serde_json::Value) -> io::Result<(&str, &str)> {
+    let id = meta["id"].as_str().unwrap_or_default();
+    let version = meta["version"].as_str().unwrap_or_default();
+    let valid_id = (2..=64).contains(&id.len())
+        && id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b));
+    let valid_version = !version.is_empty() && version.len() <= 128
+        && version.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.+~-".contains(&b));
+    if meta["schemaVersion"].as_u64() != Some(1) || !valid_id || !valid_version {
+        return Err(io::Error::other("Unsupported Fabric metadata"));
+    }
+    Ok((id, version))
+}
+
+/// Count code and declared integration points without loading any Java classes.
+fn fabric_code_summary(meta: &serde_json::Value, names: &[String]) -> String {
+    let classes = names.iter().filter(|n| n.ends_with(".class")).count();
+    let nested = names.iter().filter(|n| n.ends_with(".jar")).count();
+    let entrypoints = meta["entrypoints"].as_object().map_or(0, |m| m.len());
+    let mixins = meta["mixins"].as_array().map_or(0, |a| a.len());
+    format!("{classes} classes, {entrypoints} entrypoint groups, {mixins} mixin configs, {nested} nested jars")
+}
+
 /// Stage original Fabric resources for Sunrise. Never invoke a JVM or enable a mod.
 fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
     use sha2::{Digest, Sha256, Sha512};
@@ -188,15 +213,11 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
         return Err(io::Error::other("Fabric manifest too large"));
     }
     let meta: serde_json::Value = serde_json::from_slice(&raw).map_err(io::Error::other)?;
-    let id = meta["id"].as_str().unwrap_or_default();
-    let version = meta["version"].as_str().unwrap_or_default();
-    if meta["schemaVersion"].as_u64() != Some(1)
-        || !id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        || version.len() > 128
-        || !version.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.+~-".contains(&b))
-    {
-        return Err(io::Error::other("Unsupported Fabric metadata"));
-    }
+    let (id, version) = fabric_identity(&meta)?;
+    let names = archive.file_names()
+        .filter_map(|n| n.ok().map(|n| n.into_owned()))
+        .collect::<Vec<_>>();
+    let code_summary = fabric_code_summary(&meta, &names);
     let mut total = 0u64;
     let mut resources = 0usize;
     for index in 0..archive.len() {
@@ -221,7 +242,7 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
     let stackable = id == "stackable" && version == "2.1.1"
         && fingerprint == "dae44e5c41e8f50342da068a8ff913761012ad0bbfaf9994a8c9dcd15f6feebeef9ae10a6d8274f94eb32e56777656d546fc3d5d9d2e86d4f9fe433ca114f1e0";
     if resources == 0 && !stackable {
-        return Err(io::Error::other(format!("{id}: no assets/data. Java and Mixins need a port.")));
+        return Err(io::Error::other(format!("{id}: no assets/data; {code_summary}. Java and Mixins need a port.")));
     }
 
     let store = game.join("jars");
@@ -301,7 +322,7 @@ capabilities = ["registries"]
     result?;
     Ok(Installed {
         kind: Kind::Mod,
-        message: if stackable { "Stackable Bridge 1024: enable in a new world under Mods & Data Packs".into() } else { format!("{id}: {resources} assets/data files only. No Java or Mixins. Options > Mods") },
+        message: if stackable { "Stackable Bridge 1024: enable in a new world under Mods & Data Packs".into() } else { format!("{id}: {resources} assets/data files only; {code_summary}. Java and Mixins are not executed. Options > Mods") },
         path: Some(target),
     })
 }
@@ -686,6 +707,29 @@ mod tests {
     }
 
     #[test]
+    fn fabric_identity_rejects_unsafe_values() {
+        let good = serde_json::json!({"schemaVersion": 1, "id": "demo_mod", "version": "1.2.0+mc"});
+        assert_eq!(fabric_identity(&good).unwrap(), ("demo_mod", "1.2.0+mc"));
+        for id in ["a", "../escape", "a/escape", "a\\\"evil", "Demo", "a\nb"] {
+            let bad = serde_json::json!({"schemaVersion": 1, "id": id, "version": "1"});
+            assert!(fabric_identity(&bad).is_err(), "{id:?}");
+        }
+        for version in ["", "../bad", "1\nside = \"both\""] {
+            let bad = serde_json::json!({"schemaVersion": 1, "id": "demo", "version": version});
+            assert!(fabric_identity(&bad).is_err(), "{version:?}");
+        }
+    }
+
+    #[test]
+    fn fabric_summary_reports_untranslated_code() {
+        let meta = serde_json::json!({"entrypoints": {"main": ["Demo"], "client": ["Client"]}, "mixins": ["demo.mixins.json"]});
+        let names = ["Demo.class", "Client.class", "META-INF/jars/api.jar", "assets/demo/lang/en_us.json"]
+            .map(str::to_owned);
+        assert_eq!(fabric_code_summary(&meta, &names),
+            "2 classes, 2 entrypoint groups, 1 mixin configs, 1 nested jars");
+    }
+
+    #[test]
     fn fabric_layer_requires_resources_and_keeps_the_original_external() {
         let dir = scratch("fabric-layer");
         let jar = dir.join("test.jar");
@@ -1026,3 +1070,4 @@ mod tests {
         assert!(places.game.join("resourcepacks/pack.zip").is_file());
     }
 }
+
