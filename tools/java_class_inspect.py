@@ -28,7 +28,7 @@ class Reader:
         return int.from_bytes(self.take(4), "big")
 
 
-def inspect_class(data):
+def inspect_class(data, *, include_code=False):
     r = Reader(data)
     if r.u4() != 0xCAFEBABE:
         raise ValueError("not a class file")
@@ -71,25 +71,44 @@ def inspect_class(data):
     def class_name(index):
         return utf(get(index, 7)) if index else None
 
-    def attributes():
+    def attributes(with_code=False):
         result = []
         for _ in range(r.u2()):
             name = utf(r.u2())
-            r.take(r.u4())
+            raw = r.take(r.u4())
             result.append(name)
+            if with_code and name == "Code":
+                if result.count("Code") != 1:
+                    raise ValueError("duplicate Code attribute")
+                code = Reader(raw)
+                max_stack, max_locals = code.u2(), code.u2()
+                body = bytes(code.take(code.u4()))
+                exceptions = code.u2()
+                code.take(8 * exceptions)
+                for _ in range(code.u2()):
+                    utf(code.u2())
+                    code.take(code.u4())
+                if code.pos != len(code.data):
+                    raise ValueError("trailing Code attribute bytes")
+                result.append(dict(max_stack=max_stack, max_locals=max_locals,
+                                   bytecode=body, exceptions=exceptions))
         return result
 
-    def members():
+    def members(with_code=False):
         result = []
         for _ in range(r.u2()):
             flags, name, desc = r.u2(), utf(r.u2()), utf(r.u2())
-            result.append(dict(name=name, descriptor=desc, flags=flags,
-                               attributes=attributes()))
+            attrs = attributes(with_code)
+            member = dict(name=name, descriptor=desc, flags=flags,
+                          attributes=[a for a in attrs if isinstance(a, str)])
+            if with_code:
+                member["code"] = next((a for a in attrs if isinstance(a, dict)), None)
+            result.append(member)
         return result
 
     flags, this, parent = r.u2(), r.u2(), r.u2()
     interfaces = [class_name(r.u2()) for _ in range(r.u2())]
-    fields, methods = members(), members()
+    fields, methods = members(), members(include_code)
     attrs = attributes()
     if r.pos != len(r.data):
         raise ValueError("trailing class bytes")
@@ -100,11 +119,17 @@ def inspect_class(data):
             name, desc = get(pair, 12)
             references.append(dict(kind={9:"field",10:"method",11:"interface"}[entry[0]],
                                    owner=class_name(owner), name=utf(name), descriptor=utf(desc)))
-    return dict(name=class_name(this), parent=class_name(parent), major=major,
+    report = dict(name=class_name(this), parent=class_name(parent), major=major,
                 minor=minor, flags=flags, interfaces=interfaces, fields=fields,
                 methods=methods, attributes=attrs, references=references,
                 mixin_candidate=any(e and e[0] == 1 and
                     e[1].startswith("Lorg/spongepowered/asm/mixin/") for e in pool))
+    if include_code:
+        report["integer_constants"] = {
+            i: int.from_bytes(bytes.fromhex(e[1]), "big", signed=True)
+            for i, e in enumerate(pool) if e and e[0] == 3
+        }
+    return report
 
 
 def inspect_jar(path):
