@@ -43,6 +43,23 @@ PROBE = """public final class Probe implements ModInitializer {
             new Item.Properties().setId(another)));
     }
 }"""
+HELPER = """public final class HelperProbe implements ModInitializer {
+    public static final Item COBALT = register("cobalt_chip", 21);
+    private static final Item AMBER = register("amber_chip", 64);
+
+    private static ResourceKey<Item> key(String name) {
+        return ResourceKey.create(Registries.ITEM, Identifier.fromNamespaceAndPath("jar_helper_probe", name));
+    }
+    private static int size(int n) { return n * 2; }
+    private static Item register(String name, int count) {
+        ResourceKey<Item> k = key(name);
+        return Registry.register(BuiltInRegistries.ITEM, k,
+            new Item(new Item.Properties().setId(k).stacksTo(count)));
+    }
+    public void onInitialize() {
+        Item result = register("jade_chip", size(5));
+    }
+}"""
 def json_bytes(x): return json.dumps(x, separators=(",", ":")).encode()
 
 def png(color):
@@ -78,25 +95,44 @@ def build(out):
             "Duplicate":base.replace('"amber_chip"', '"cobalt_chip"'),
             "Constructor":base.replace("public void onInitialize()", "public Probe() { System.out.println(42); } public void onInitialize()"),
             "Fields":base.replace("public void onInitialize()", "static int x=1; public void onInitialize()"),
+            "HelperProbe":HELPER,
+            "Recursive":HELPER.replace("return n * 2;", "return size(n);"),
+            "UnsupportedHelper":HELPER.replace("return n * 2;", "return Math.abs(n);"),
+            "DuplicateHelper":HELPER.replace('"jade_chip"', '"cobalt_chip"'),
+            "MutableField":HELPER.replace("public static final Item COBALT", "public static Item COBALT"),
+            "UnusedHelper":HELPER.replace("public void onInitialize()", "private static int unused(int n) { return n; } public void onInitialize()"),
+            "ForeignHelper":HELPER.replace('"jar_helper_probe"', '"minecraft"'),
+            "BadHelperStack":HELPER.replace("size(5)", "size(50)"),
+            "NoFieldInit":HELPER.replace('register("cobalt_chip", 21)', 'null'),
+            "InstanceHelper":HELPER.replace('private static int size', 'private int size'),
+
         }
         for cls, source in mutations.items():
             f=temp/"bridgeprobe"/(cls+".java"); f.parent.mkdir(parents=True,exist_ok=True)
-            f.write_text("package bridgeprobe;\n"+IMPORTS+source.replace("Probe",cls))
+            f.write_text("package bridgeprobe;\n"+IMPORTS+source.replace("HelperProbe" if "class HelperProbe" in source else "Probe",cls))
             sources.append(f)
         javac=["javac"] if __import__("shutil").which("javac") else ["java","-m","jdk.compiler/com.sun.tools.javac.Main"]
         subprocess.run(javac+["-source","21","-target","21","-g:none","-d",str(temp/"classes")]+list(map(str,sources)), check=True)
         for cls in mutations:
             (out/(cls+".class")).write_bytes((temp/"classes"/"bridgeprobe"/(cls+".class")).read_bytes())
-    manifest={"schemaVersion":1,"id":"jar_probe","version":"1.0.0","name":"JAR Bridge Probe","environment":"*","entrypoints":{"main":["bridgeprobe.Probe"]},"depends":{"fabricloader":"*","minecraft":"26.3"}}
-    with zipfile.ZipFile(out/"Jar-Bridge-Probe-1.0.0.jar","w",zipfile.ZIP_DEFLATED) as jar:
-        jar.writestr("fabric.mod.json",json_bytes(manifest))
-        jar.write(out/"Probe.class","bridgeprobe/Probe.class")
-        for path, color in (("cobalt_chip",(44,125,230)),("amber_chip",(239,151,38))):
-            jar.writestr(f"assets/jar_probe/items/{path}.json",json_bytes({"model":{"type":"minecraft:model","model":f"jar_probe:item/{path}"}}))
-            jar.writestr(f"assets/jar_probe/models/item/{path}.json",json_bytes({"parent":"minecraft:item/generated","textures":{"layer0":f"jar_probe:item/{path}"}}))
-            jar.writestr(f"assets/jar_probe/textures/item/{path}.png",png(color))
-        for lang, names in (("en_us",("Cobalt Chip","Amber Chip")),("pt_br",("Fragmento de cobalto","Fragmento de âmbar"))):
-            jar.writestr(f"assets/jar_probe/lang/{lang}.json",json_bytes(dict(zip(("item.jar_probe.cobalt_chip","item.jar_probe.amber_chip"),names))))
+    def package(namespace, cls, filename, entries):
+        manifest={"schemaVersion":1,"id":namespace,"version":"1.0.0","name":"JAR Bridge Probe" if cls=="Probe" else "JAR Helper Probe",
+                  "environment":"*","entrypoints":{"main":[f"bridgeprobe.{cls}"]},"depends":{"fabricloader":"*","minecraft":"26.3"}}
+        with zipfile.ZipFile(out/filename,"w",zipfile.ZIP_DEFLATED) as jar:
+            jar.writestr("fabric.mod.json",json_bytes(manifest))
+            jar.write(out/(cls+".class"),f"bridgeprobe/{cls}.class")
+            for path,color,en,pt in entries:
+                jar.writestr(f"assets/{namespace}/items/{path}.json",json_bytes({"model":{"type":"minecraft:model","model":f"{namespace}:item/{path}"}}))
+                jar.writestr(f"assets/{namespace}/models/item/{path}.json",json_bytes({"parent":"minecraft:item/generated","textures":{"layer0":f"{namespace}:item/{path}"}}))
+                jar.writestr(f"assets/{namespace}/textures/item/{path}.png",png(color))
+            for lang,i in (("en_us",2),("pt_br",3)):
+                jar.writestr(f"assets/{namespace}/lang/{lang}.json",json_bytes({f"item.{namespace}.{x[0]}":x[i] for x in entries}))
+    entries=[("cobalt_chip",(44,125,230),"Cobalt Chip","Fragmento de cobalto"),
+             ("amber_chip",(239,151,38),"Amber Chip","Fragmento de âmbar")]
+    package("jar_probe","Probe","Jar-Bridge-Probe-1.0.0.jar",entries)
+    package("jar_helper_probe","HelperProbe","Jar-Helper-Probe-1.0.0.jar",
+            entries+[("jade_chip",(41,190,115),"Jade Chip","Fragmento de jade")])
     return out
 if __name__=="__main__":
     print(build(sys.argv[1] if len(sys.argv)>1 else "probe-output"))
+

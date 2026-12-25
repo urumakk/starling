@@ -7,7 +7,12 @@ and a stack size (default 64). The original JAR remains in the verified resource
 
 ## Supported subset
 
-- One public plain class implementing ModInitializer, no fields, trivial constructor, only onInitialize.
+- One public plain class implementing ModInitializer, trivial constructor, and onInitialize.
+- Optional static initializer and static final plain Item fields, assigned exclusively in the class initializer.
+- Same-class static helpers called from the initializer or another helper; parameter types are int,
+  String, ResourceKey and Identifier; returns may additionally be void or a registered plain Item.
+- At most 16 helpers, 4 arguments per helper, 8 call frames, 64 translated items and 32,768 instructions.
+  Unused helpers, recursion beyond the depth limit, uninitialized or reassigned fields are rejected.
 - Named item registry, ResourceKey/Identifier, Item.Properties.setId/stacksTo and plain Item.
 - Integer literals, locals and wrapping addition/subtraction/multiplication.
 - Item model JSON must exist. Item namespace must be the Fabric manifest ID.
@@ -35,3 +40,18 @@ The Android test uses its own original pixel textures and name strings.
 4. Expect cobalt stacks of 21 (21+21+21+1) and amber default 64. Check appearance, drop/pickup,
    saving and reloading. Do not experiment on an important world.
 5. If an older resource-only bridge for jar_probe already exists, remove/disable that bridge first.
+
+## Probe for static fields and helper methods
+
+`Jar-Helper-Probe-1.0.0.jar` is a separate mod (`jar_helper_probe`). It registers two final
+static items during class initialization and a third through nested helper calls during onInitialize.
+Expect **3 plain items translated**, then test in a new world:
+
+- `/give @s jar_helper_probe:cobalt_chip 64` — stacks of 21.
+- `/give @s jar_helper_probe:amber_chip 64` — stacks of 64.
+- `/give @s jar_helper_probe:jade_chip 64` — stacks of 10.
+
+The same test suite exercises recursive and unsupported calls, foreign namespaces, bad stack sizes,
+duplicates, mutable/missing fields, unused and instance helpers, truncated class files and 25,000
+deterministic byte mutations. Multi-class archives and arbitrary JVM code remain unsupported.
+
