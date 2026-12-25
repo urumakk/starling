@@ -7,12 +7,20 @@ and a stack size (default 64). The original JAR remains in the verified resource
 
 ## Supported subset
 
-- One public plain class implementing ModInitializer, trivial constructor, and onInitialize.
+- One public plain class implementing ModInitializer, trivial constructor, and onInitialize;
+  additional plain classes in the same JAR may contain static helpers and final item fields.
 - Optional static initializer and static final plain Item fields, assigned exclusively in the class initializer.
-- Same-class static helpers called from the initializer or another helper; parameter types are int,
+- Literal static final String and int fields with JVM ConstantValue metadata (such as MOD_ID);
+  computed or mutable fields are not accepted.
+- Static helpers called from the initializer or another helper, resolving owner, name, signature and
+  access flags against the same JAR; parameter types are int,
   String, ResourceKey and Identifier; returns may additionally be void or a registered plain Item.
-- At most 16 helpers, 4 arguments per helper, 8 call frames, 64 translated items and 32,768 instructions.
-  Unused helpers, recursion beyond the depth limit, uninitialized or reassigned fields are rejected.
+- Classes are initialized at first active use (static calls/fields), not archive order; same-class
+  static accesses work during initialization, but cross-class initialization cycles are rejected.
+- Limits: 16 classes, 1 MiB per class, 4 MiB total class bytes, 16 helpers per class, 4 arguments per
+  helper, 8 call frames, 64 translated items and 32,768 instructions across the archive.
+  Unused classes/helpers, unresolved/inaccessible references, recursion beyond the depth limit,
+  uninitialized or reassigned fields and reserved runtime class names are rejected.
 - Named item registry, ResourceKey/Identifier, Item.Properties.setId/stacksTo and plain Item.
 - Integer literals, locals and wrapping addition/subtraction/multiplication.
 - Item model JSON must exist. Item namespace must be the Fabric manifest ID.
@@ -53,5 +61,23 @@ Expect **3 plain items translated**, then test in a new world:
 
 The same test suite exercises recursive and unsupported calls, foreign namespaces, bad stack sizes,
 duplicates, mutable/missing fields, unused and instance helpers, truncated class files and 25,000
-deterministic byte mutations. Multi-class archives and arbitrary JVM code remain unsupported.
+deterministic byte mutations. Arbitrary JVM code, dynamically loaded classes and external dependencies remain unsupported.
 
+
+## Probe for multi-class registration
+
+`Jar-MultiClass-Probe-1.0.0.jar` (namespace `jar_multi_probe`) contains an initializer, a static item
+registry, a public factory in a subpackage and a package-private key helper. It also uses named
+String and integer constants. The entrypoint reads a
+foreign static field first, calls the registry initializer twice, then calls the factory directly.
+Expect **4 plain items translated**; initialization must register each item only once.
+
+- `/give @s jar_multi_probe:cobalt_chip 64` — stacks of 21.
+- `/give @s jar_multi_probe:amber_chip 64` — stacks of 64.
+- `/give @s jar_multi_probe:jade_chip 64` — stacks of 10.
+- `/give @s jar_multi_probe:onyx_chip 64` — stacks of 7.
+
+Tests reverse archive class order and reject missing/duplicate classes, extra unused classes, reserved
+class names, visibility violations, field initialization cycles and cross-class method recursion.
+The multi-class fixtures also receive deterministic byte mutations. The device test still requires
+a Starling APK containing this revision.

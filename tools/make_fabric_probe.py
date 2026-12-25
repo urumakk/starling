@@ -60,6 +60,54 @@ HELPER = """public final class HelperProbe implements ModInitializer {
         Item result = register("jade_chip", size(5));
     }
 }"""
+# The entrypoint and item registry are intentionally in different classes, and the
+# factory is public in a subpackage. Each class file is built from original stubs.
+MULTI = {
+    "bridgeprobe.MultiProbe": """public final class MultiProbe implements ModInitializer {
+        public static final String MOD_ID = "jar_multi_probe";
+        public static final int EXTRA_STACK = 7;
+        public void onInitialize() {
+            Item item = ModItems.COBALT; // getstatic initializes ModItems first.
+            ModItems.initialize();
+            ModItems.initialize(); // must not register the final fields twice.
+            Item another = bridgeprobe.factory.ItemFactory.register("onyx_chip", EXTRA_STACK);
+        }
+    }""",
+    "bridgeprobe.ModItems": """final class ModItems {
+        static final Item COBALT = bridgeprobe.factory.ItemFactory.register("cobalt_chip", 21);
+        static final Item AMBER = bridgeprobe.factory.ItemFactory.register("amber_chip", 64);
+        static final Item JADE = bridgeprobe.factory.ItemFactory.register("jade_chip", 10);
+        private ModItems() {}
+        static void initialize() {}
+    }""",
+    "bridgeprobe.factory.ItemFactory": """public final class ItemFactory {
+        private ItemFactory() {}
+        public static Item register(String name, int size) {
+            ResourceKey<Item> key = Keys.key(name);
+            return Registry.register(BuiltInRegistries.ITEM, key,
+                new Item(new Item.Properties().setId(key).stacksTo(size)));
+        }
+    }""",
+    "bridgeprobe.factory.Keys": """final class Keys {
+        private Keys() {}
+        static ResourceKey<Item> key(String name) {
+            return ResourceKey.create(Registries.ITEM, Identifier.fromNamespaceAndPath(bridgeprobe.MultiProbe.MOD_ID, name));
+        }
+    }""",
+}
+MULTI_NEGATIVE = {
+    "bridgeprobe.EmptyUtility": "final class EmptyUtility { private EmptyUtility() {} }",
+    "bridgeprobe.CycleRoot": """public final class CycleRoot implements ModInitializer {
+        public void onInitialize() { Item a = CycleA.A; }
+    }""",
+    "bridgeprobe.CycleA": "final class CycleA { static final Item A = CycleB.B; }",
+    "bridgeprobe.CycleB": "final class CycleB { static final Item B = CycleA.A; }",
+    "bridgeprobe.MethodCycleRoot": """public final class MethodCycleRoot implements ModInitializer {
+        public void onInitialize() { MethodCycleA.call(); }
+    }""",
+    "bridgeprobe.MethodCycleA": "final class MethodCycleA { static void call() { MethodCycleB.call(); } }",
+    "bridgeprobe.MethodCycleB": "final class MethodCycleB { static void call() { MethodCycleA.call(); } }",
+}
 def json_bytes(x): return json.dumps(x, separators=(",", ":")).encode()
 
 def png(color):
@@ -111,16 +159,31 @@ def build(out):
             f=temp/"bridgeprobe"/(cls+".java"); f.parent.mkdir(parents=True,exist_ok=True)
             f.write_text("package bridgeprobe;\n"+IMPORTS+source.replace("HelperProbe" if "class HelperProbe" in source else "Probe",cls))
             sources.append(f)
+        for fqcn, source in (MULTI | MULTI_NEGATIVE).items():
+            f=temp/(fqcn.replace(".","/")+".java")
+            f.parent.mkdir(parents=True,exist_ok=True)
+            f.write_text("package "+fqcn.rsplit(".",1)[0]+";\n"+IMPORTS+source)
+            sources.append(f)
         javac=["javac"] if __import__("shutil").which("javac") else ["java","-m","jdk.compiler/com.sun.tools.javac.Main"]
         subprocess.run(javac+["-source","21","-target","21","-g:none","-d",str(temp/"classes")]+list(map(str,sources)), check=True)
         for cls in mutations:
             (out/(cls+".class")).write_bytes((temp/"classes"/"bridgeprobe"/(cls+".class")).read_bytes())
-    def package(namespace, cls, filename, entries):
-        manifest={"schemaVersion":1,"id":namespace,"version":"1.0.0","name":"JAR Bridge Probe" if cls=="Probe" else "JAR Helper Probe",
+        for fqcn in MULTI | MULTI_NEGATIVE:
+            classpath=fqcn.replace(".","/")+".class"
+            dst=out/classpath
+            dst.parent.mkdir(parents=True,exist_ok=True)
+            dst.write_bytes((temp/"classes"/classpath).read_bytes())
+    def package(namespace, cls, filename, entries, classes=None):
+        manifest={"schemaVersion":1,"id":namespace,"version":"1.0.0","name":{"Probe":"JAR Bridge Probe","HelperProbe":"JAR Helper Probe","MultiProbe":"JAR Multi-Class Probe"}[cls],
                   "environment":"*","entrypoints":{"main":[f"bridgeprobe.{cls}"]},"depends":{"fabricloader":"*","minecraft":"26.3"}}
         with zipfile.ZipFile(out/filename,"w",zipfile.ZIP_DEFLATED) as jar:
             jar.writestr("fabric.mod.json",json_bytes(manifest))
-            jar.write(out/(cls+".class"),f"bridgeprobe/{cls}.class")
+            if classes is None:
+                jar.write(out/(cls+".class"),f"bridgeprobe/{cls}.class")
+            else:
+                for fqcn in classes:
+                    classpath=fqcn.replace(".","/")+".class"
+                    jar.write(out/classpath, classpath)
             for path,color,en,pt in entries:
                 jar.writestr(f"assets/{namespace}/items/{path}.json",json_bytes({"model":{"type":"minecraft:model","model":f"{namespace}:item/{path}"}}))
                 jar.writestr(f"assets/{namespace}/models/item/{path}.json",json_bytes({"parent":"minecraft:item/generated","textures":{"layer0":f"{namespace}:item/{path}"}}))
@@ -132,6 +195,10 @@ def build(out):
     package("jar_probe","Probe","Jar-Bridge-Probe-1.0.0.jar",entries)
     package("jar_helper_probe","HelperProbe","Jar-Helper-Probe-1.0.0.jar",
             entries+[("jade_chip",(41,190,115),"Jade Chip","Fragmento de jade")])
+    package("jar_multi_probe","MultiProbe","Jar-MultiClass-Probe-1.0.0.jar",
+            entries+[("jade_chip",(41,190,115),"Jade Chip","Fragmento de jade"),
+                     ("onyx_chip",(65,56,83),"Onyx Chip","Fragmento de ônix")],
+            classes=MULTI)
     return out
 if __name__=="__main__":
     print(build(sys.argv[1] if len(sys.argv)>1 else "probe-output"))
