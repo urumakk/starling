@@ -168,8 +168,126 @@ pub struct Installed {
     pub path: Option<PathBuf>,
 }
 
+/// Stage original Fabric resources for Sunrise. Never invoke a JVM or enable a mod.
+fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
+    use sha2::{Digest, Sha256, Sha512};
+    use std::io::{Read, Write};
+    use sunrise_mod_package::manifest::JarRef;
+
+    const LIMIT: u64 = 512 * 1024 * 1024;
+    let file = File::open(path)?;
+    if file.metadata()?.len() > LIMIT {
+        return Err(io::Error::other("JAR exceeds 512 MiB"));
+    }
+    let mut archive = zip::ZipArchive::new(file).map_err(io::Error::other)?;
+    let mut raw = Vec::new();
+    archive.by_name("fabric.mod.json")
+        .map_err(|_| io::Error::other("Expected Fabric JAR with fabric.mod.json"))?
+        .take(1_048_577).read_to_end(&mut raw)?;
+    if raw.len() > 1_048_576 {
+        return Err(io::Error::other("Fabric manifest too large"));
+    }
+    let meta: serde_json::Value = serde_json::from_slice(&raw).map_err(io::Error::other)?;
+    let id = meta["id"].as_str().unwrap_or_default();
+    let version = meta["version"].as_str().unwrap_or_default();
+    if meta["schemaVersion"].as_u64() != Some(1)
+        || !id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        || version.len() > 128
+        || !version.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.+~-".contains(&b))
+    {
+        return Err(io::Error::other("Unsupported Fabric metadata"));
+    }
+    let mut total = 0u64;
+    let mut resources = 0usize;
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index).map_err(io::Error::other)?;
+        total = total.saturating_add(entry.size());
+        if total > LIMIT || entry.enclosed_name().is_none() || entry.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000) {
+            return Err(io::Error::other("Unsafe or oversized JAR"));
+        }
+        let name = entry.name();
+        if !entry.is_dir() && (name.starts_with("assets/") || name.starts_with("data/")) {
+            if name.split('/').count() < 3 || name.contains(['\\', ':'])
+                || name.split('/').any(|s| s.is_empty() || s.ends_with(['.', ' ']))
+            {
+                return Err(io::Error::other("Invalid JAR resource path"));
+            }
+            resources += 1;
+        }
+    }
+    drop(archive);
+    if resources == 0 {
+        return Err(io::Error::other(format!("{id}: no assets/data. Java and Mixins need a port.")));
+    }
+
+    let store = game.join("jars");
+    let mods = game.join("sunrise-mods");
+    fs::create_dir_all(&store)?;
+    fs::create_dir_all(&mods)?;
+    let bridge = format!("fabric_{}_{}", id.replace('-', "_").chars().take(48).collect::<String>(),
+                         &format!("{:x}", Sha256::digest(id.as_bytes()))[..8]);
+    let target = mods.join(format!("{bridge}.smod"));
+    if target.try_exists()? {
+        return Err(io::Error::other(format!("{id}: resource bridge already installed")));
+    }
+    fn hash(path: &Path) -> io::Result<String> {
+        let mut source = File::open(path)?.take(LIMIT + 1);
+        let mut digest = Sha512::new();
+        let mut buf = [0u8; 16384];
+        loop {
+            let count = source.read(&mut buf)?;
+            if count == 0 {
+                return Ok(format!("{:x}", digest.finalize()));
+            }
+            digest.update(&buf[..count]);
+        }
+    }
+    let reference = JarRef::new(id.to_owned(), version.to_owned(), hash(path)?)
+        .map_err(io::Error::other)?;
+    let cached = reference.cache_path(&store);
+    let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    writer.start_file("sunrise-mod.toml", zip::write::SimpleFileOptions::default())
+        .map_err(io::Error::other)?;
+    writeln!(writer, "id = \"{bridge}\"\nname = \"{id} (resources only)\"\nversion = \"0.2.0\"\nside = \"both\"\napi = \"0.2\"\ncapabilities = [\"registries\"]\n\n[[jar]]\nid = \"{id}\"\nversion = \"{version}\"\nsha512 = \"{}\"", reference.sha512())?;
+    let bytes = writer.finish().map_err(io::Error::other)?.into_inner();
+    let mut check = zip::ZipArchive::new(io::Cursor::new(&bytes)).map_err(io::Error::other)?;
+    sunrise_mod_package::Package::read_zip(&mut check).map_err(io::Error::other)?;
+    let fresh = !cached.try_exists()?;
+    let mut created = false;
+    let result = (|| -> io::Result<()> {
+        if fresh {
+            let mut copy = File::create_new(&cached)?;
+            created = true;
+            io::copy(&mut File::open(path)?.take(LIMIT + 1), &mut copy)?;
+            copy.sync_all()?;
+        }
+        if hash(&cached)? != reference.sha512() {
+            return Err(io::Error::other("JAR cache verification failed"));
+        }
+        let mut package = File::create_new(&target)?;
+        if let Err(e) = package.write_all(&bytes).and_then(|_| package.sync_all()) {
+            drop(package);
+            let _ = fs::remove_file(&target);
+            return Err(e);
+        }
+        Ok(())
+    })();
+    if result.is_err() && created {
+        let _ = fs::remove_file(&cached);
+    }
+    result?;
+    Ok(Installed {
+        kind: Kind::Mod,
+        message: format!("{id}: {resources} assets/data files only. No Java or Mixins. Options > Mods"),
+        path: Some(target),
+    })
+}
+
 /// Put the file `name` (at `path`) where the game finds it.
 pub fn install(path: &Path, name: &str, places: &Places) -> Result<Installed, String> {
+    if Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("jar")) {
+        return fabric_layer(path, &places.game).map_err(|e| e.to_string());
+    }
     // Starling: a Horizon package (`.hmod`) is a copy of it rewritten as Sunrise's, as the
     // catalog's install adopts it, and then imported as one.
     if sunrise_mod_package::horizon::holds(path) {
@@ -542,6 +660,25 @@ mod tests {
             z.write_all(data).unwrap();
         }
         z.finish().unwrap();
+    }
+
+    #[test]
+    fn fabric_layer_requires_resources_and_keeps_the_original_external() {
+        let dir = scratch("fabric-layer");
+        let jar = dir.join("test.jar");
+        let meta = br#"{"schemaVersion":1,"id":"demo","version":"1.0"}"#;
+        let places = Places { game: dir.clone(), resources: dir.join("resources") };
+        zip_of(&jar, &[("fabric.mod.json", meta), ("Demo.class", b"test")]);
+        assert!(install(&jar, "test.jar", &places).is_err());
+        assert!(!dir.join("sunrise-mods").exists());
+        zip_of(&jar, &[("fabric.mod.json", meta), ("assets/demo/lang/en_us.json", b"{}")]);
+        let added = install(&jar, "test.jar", &places).unwrap();
+        assert_eq!(added.kind, Kind::Mod);
+        let cache = fs::read_dir(dir.join("jars")).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(fs::read(cache).unwrap(), fs::read(&jar).unwrap());
+        assert!(sunrise_mod_package::Package::read(&added.path.unwrap()).is_ok());
+        assert!(install(&jar, "test.jar", &places).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn scratch(name: &str) -> PathBuf {
