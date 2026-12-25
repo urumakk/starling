@@ -238,8 +238,8 @@ fn saved_item_id(tag: &Tag) -> Option<String> {
 /// patch is cloned only when it holds a transient entry. A refused registered
 /// effect remains in the saved patch but isn't installed in the live stack.
 ///
-/// ItemStack.CODEC's count range is independent of the item's stack limit;
-/// an out-of-range count uses the field's default of one. The id is read as an
+/// Saved stacks may use the extended limits enabled by Stackable Bridge.
+/// Invalid counts still fall back to one. The id is read as an
 /// `Identifier`: `stone` is `minecraft:stone` (a summoned display's or a
 /// command's NBT often leaves the namespace out), and an id that is no valid
 /// identifier makes no stack.
@@ -254,7 +254,7 @@ pub(crate) fn item_from_nbt_with_effects(
     let id = saved_item_id(tag)?;
     let count = number(tag.get("count"))
         .or_else(|| number(tag.get("Count")))
-        .filter(|count| (1..=99).contains(count))
+        .filter(|count| (1..=1024).contains(count))
         .unwrap_or(1) as u32;
     let mut persistent = None;
     let components = match tag.get("components") {
@@ -424,7 +424,7 @@ mod tests {
     fn persistent_count_checks_the_java_int_not_the_long() {
         let (tag, _) = sunrise_core::nbt::parse_snbt(r#"{id:"stone",count:4294967301L}"#).unwrap();
         assert_eq!(item_from_persistent_nbt(&tag).unwrap().count, 5);
-        assert_eq!(item_from_nbt(&tag).unwrap().count, 1);
+        assert_eq!(item_from_nbt(&tag).unwrap().count, 5);
     }
 
     /// `ItemStackTemplate.CODEC`'s `components` is `DataComponentPatch.CODEC.optionalFieldOf`:
@@ -451,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn nbt_count_defaults_to_one_outside_codec_range() {
+    fn saved_count_preserves_extended_stacks() {
         for item in ["minecraft:stone", "minecraft:diamond_sword"] {
             for (raw, expected) in [
                 (None, 1),
@@ -461,9 +461,11 @@ mod tests {
                 (Some(Tag::Int(2)), 2),
                 (Some(Tag::Int(64)), 64),
                 (Some(Tag::Int(99)), 99),
-                (Some(Tag::Int(100)), 1),
-                (Some(Tag::Int(255)), 1),
-                (Some(Tag::Int(256)), 1),
+                (Some(Tag::Int(100)), 100),
+                (Some(Tag::Int(255)), 255),
+                (Some(Tag::Int(256)), 256),
+                (Some(Tag::Int(1024)), 1024),
+                (Some(Tag::Int(1025)), 1),
                 (Some(Tag::Int(i32::MAX)), 1),
                 (Some(Tag::Byte(1)), 1),
                 (Some(Tag::Float(1.5_f32.to_bits())), 1),
