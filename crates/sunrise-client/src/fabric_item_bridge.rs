@@ -1,4 +1,4 @@
-//! Bounded, opt-in recognition of straight-line Fabric item registrations.
+//! Bounded, opt-in recognition of straight-line Fabric item registrations and same-class helpers.
 //! No JVM, reflection, native code, or arbitrary method execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
@@ -82,11 +82,20 @@ fn path_ok(path:&str)->bool{
 }
 fn code<'a>(r:&mut Reader<'a>,p:&Pool)->Result<(&'a [u8],usize,usize)>{
     let mut found=None;
+    let mut signature=false;
     let count=r.u16()?;
     for _ in 0..count{
         let name=p.utf(r.u16()?)?;
         let n=r.u32()? as usize;
         let data=r.take(n)?;
+        if name=="Signature" && !signature {
+            // Generic type metadata has no execution semantics. Validate its structure.
+            let mut attr=Reader::new(data);
+            p.utf(attr.u16()?)?;
+            if !attr.done(){return Err("invalid Signature attribute")}
+            signature=true;
+            continue;
+        }
         if name!="Code" || found.is_some(){return Err("unsupported method attribute")}
         let mut c=Reader::new(data);
         let stack=c.u16()? as usize; let locals=c.u16()? as usize;
@@ -104,13 +113,63 @@ fn code<'a>(r:&mut Reader<'a>,p:&Pool)->Result<(&'a [u8],usize,usize)>{
     }
     found.ok_or("missing Code")
 }
-fn init(code:&[u8],p:&Pool,limit:usize,locals:usize,namespace:&str)->Result<Vec<Item>>{
-    let mut r=Reader::new(code);
+// Static helper signatures deliberately exclude arrays, arbitrary objects and mutable properties.
+#[derive(Clone, Copy)]
+enum Kind { Int, Text, Item, Key, Id }
+impl Kind {
+    fn accepts(self,v:&Value)->bool {
+        matches!((self,v),(Self::Int,Value::Int(_))|(Self::Text,Value::Text(_))|
+            (Self::Item,Value::Registered)|(Self::Key,Value::Key(_))|(Self::Id,Value::Id(_)))
+    }
+}
+fn signature(desc:&str)->Result<(Vec<Kind>,Option<Kind>)>{
+    let (params,ret)=desc.strip_prefix('(').and_then(|s|s.split_once(')')).ok_or("invalid signature")?;
+    let mut params=params; let mut kinds=Vec::new();
+    while !params.is_empty(){
+        if kinds.len()>=4{return Err("helper parameter limit")}
+        if let Some(t)=params.strip_prefix('I'){kinds.push(Kind::Int);params=t;}
+        else if let Some(t)=params.strip_prefix("Ljava/lang/String;"){kinds.push(Kind::Text);params=t;}
+        else if let Some(t)=params.strip_prefix("Lnet/minecraft/resources/ResourceKey;"){kinds.push(Kind::Key);params=t;}
+        else if let Some(t)=params.strip_prefix("Lnet/minecraft/resources/Identifier;"){kinds.push(Kind::Id);params=t;}
+        else{return Err("unsupported helper parameter")}
+    }
+    let ret=match ret{
+        "V"=>None,"I"=>Some(Kind::Int),"Ljava/lang/String;"=>Some(Kind::Text),
+        "Lnet/minecraft/world/item/Item;"=>Some(Kind::Item),
+        "Lnet/minecraft/resources/ResourceKey;"=>Some(Kind::Key),
+        "Lnet/minecraft/resources/Identifier;"=>Some(Kind::Id),
+        _=>return Err("unsupported helper return")
+    };
+    Ok((kinds,ret))
+}
+#[derive(Clone, Copy)]
+struct Method<'a>{name:&'a str,desc:&'a str,bytes:&'a [u8],stack:usize,locals:usize}
+struct Vm<'a>{
+    p:&'a Pool,class:&'a str,namespace:&'a str,helpers:Vec<Method<'a>>,
+    fields:Vec<(&'a str,Option<Value>)>,items:Vec<Item>,used:Vec<bool>,budget:usize,
+}
+impl<'a> Vm<'a>{
+fn run(&mut self,method:Method<'a>,args:Vec<Value>,depth:usize)->Result<Option<Value>>{
+    if depth>=8{return Err("helper call depth")}
+    let p=self.p;
+    let (types,ret)=signature(method.desc)?;
+    if method.name=="onInitialize" {
+        if !args.is_empty()||!types.is_empty(){return Err("initializer arguments")}
+    }else if args.len()!=types.len() || !args.iter().zip(types).all(|(v,t)|t.accepts(v)){
+        return Err("invalid helper arguments")
+    }
+    let mut r=Reader::new(method.bytes);
     let mut s=Vec::new();
-    let mut local=vec![None;locals];
-    *local.get_mut(0).ok_or("missing this")?=Some(Value::This);
-    let mut items:Vec<Item>=Vec::new();
+    let mut local=vec![None;method.locals];
+    if method.name=="onInitialize" {
+        *local.get_mut(0).ok_or("missing this")?=Some(Value::This);
+    } else {
+        for (idx,arg) in args.into_iter().enumerate(){
+            *local.get_mut(idx).ok_or("missing parameter local")?=Some(arg);
+        }
+    }
     while !r.done(){
+        self.budget=self.budget.checked_sub(1).ok_or("instruction budget")?;
         let op=r.u8()?;
         match op {
             0x02..=0x08=>s.push(Value::Int(op as i32-3)),
@@ -128,7 +187,7 @@ fn init(code:&[u8],p:&Pool,limit:usize,locals:usize,namespace:&str)->Result<Vec<
                 let i=match op{0x36|0x3a=>r.u8()? as usize,0x3b..=0x3e=>(op-0x3b) as usize,_=>(op-0x4b) as usize};
                 let v=pop(&mut s)?;
                 let integer=op==0x36||(0x3b..=0x3e).contains(&op);
-                if i==0||integer!=matches!(v,Value::Int(_))||!matches!(v,Value::Int(_)|Value::Text(_)|Value::Id(_)|Value::Key(_)|Value::ItemRegistry|Value::ItemRegistryKey){return Err("mutable or unsupported local")}
+                if (i==0 && method.name=="onInitialize")||integer!=matches!(v,Value::Int(_))||!matches!(v,Value::Int(_)|Value::Text(_)|Value::Id(_)|Value::Key(_)|Value::ItemRegistry|Value::ItemRegistryKey|Value::Registered){return Err("mutable or unsupported local")}
                 *local.get_mut(i).ok_or("invalid local")?=Some(v);
             }
             0x57=>expect(&mut s,Value::Registered)?,
@@ -141,7 +200,21 @@ fn init(code:&[u8],p:&Pool,limit:usize,locals:usize,namespace:&str)->Result<Vec<
             0xb2=>match p.member(r.u16()?,9)?{
                 (REGISTRIES,"ITEM","Lnet/minecraft/resources/ResourceKey;")=>s.push(Value::ItemRegistryKey),
                 (BUILTIN,"ITEM","Lnet/minecraft/core/DefaultedRegistry;"|"Lnet/minecraft/core/Registry;")=>s.push(Value::ItemRegistry),
+                (owner,name,"Lnet/minecraft/world/item/Item;") if owner==self.class=>{
+                    let value=self.fields.iter().find(|(n,_)|*n==name)
+                        .and_then(|(_,v)|v.clone()).ok_or("uninitialized item field")?;
+                    s.push(value);
+                }
                 _=>return Err("unsupported field")
+            },
+            0xb3=>{
+                let (owner,name,desc)=p.member(r.u16()?,9)?;
+                if owner!=self.class || desc!="Lnet/minecraft/world/item/Item;" || method.name!="<clinit>" {
+                    return Err("unsupported field store")
+                }
+                expect(&mut s,Value::Registered)?;
+                let (_,v)=self.fields.iter_mut().find(|(n,_)|*n==name).ok_or("unknown item field")?;
+                if v.replace(Value::Registered).is_some(){return Err("duplicate item field assignment")}
             },
             0xbb=>match p.class(r.u16()?)?{PROPS=>s.push(Value::NewProps),ITEM=>s.push(Value::NewItem),_=>return Err("unsupported allocation")},
             0xb7=>match p.member(r.u16()?,10)?{
@@ -174,7 +247,7 @@ fn init(code:&[u8],p:&Pool,limit:usize,locals:usize,namespace:&str)->Result<Vec<
                     (ID,"fromNamespaceAndPath","(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;")=>{
                         let Value::Text(path)=pop(&mut s)? else{return Err("expected path")};
                         let Value::Text(ns)=pop(&mut s)? else{return Err("expected namespace")};
-                        if ns!=namespace||!path_ok(&path){return Err("foreign or invalid item path")}
+                        if ns!=self.namespace||!path_ok(&path){return Err("foreign or invalid item path")}
                         s.push(Value::Id(path));
                     }
                     (KEY,"create","(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;")=>{
@@ -184,20 +257,52 @@ fn init(code:&[u8],p:&Pool,limit:usize,locals:usize,namespace:&str)->Result<Vec<
                     (REG,"register","(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)Ljava/lang/Object;")=>{
                         let Value::Item(path,stack)=pop(&mut s)? else{return Err("expected plain item")};
                         expect(&mut s,Value::Key(path.clone()))?;expect(&mut s,Value::ItemRegistry)?;
-                        if items.len()>=64||items.iter().any(|i|i.path==path){return Err("duplicate or too many items")}
-                        items.push(Item{path,stack});s.push(Value::Registered);
+                        if self.items.len()>=64||self.items.iter().any(|i|i.path==path){return Err("duplicate or too many items")}
+                        self.items.push(Item{path,stack});s.push(Value::Registered);
+                    }
+                    (owner,name,desc) if owner==self.class && p.member(n,10).is_ok()=>{
+                        let idx=self.helpers.iter().position(|m|m.name==name&&m.desc==desc)
+                            .ok_or("unsupported same-class call")?;
+                        let callee=self.helpers[idx];
+                        let (kinds,_)=signature(desc)?;
+                        let mut args=Vec::with_capacity(kinds.len());
+                        for kind in kinds.iter().rev(){
+                            let arg=pop(&mut s)?;
+                            if !kind.accepts(&arg){return Err("helper argument type")}
+                            args.push(arg);
+                        }
+                        args.reverse();
+                        self.used[idx]=true;
+                        if let Some(value)=self.run(callee,args,depth+1)?{s.push(value);}
                     }
                     _=>return Err("unsupported static call")
                 }
             }
-            0xb1=>{if !r.done()||!s.is_empty()||items.is_empty(){return Err("invalid return or no registrations")}return Ok(items)}
+            0xc0=>{
+                if p.class(r.u16()?)?!=ITEM{return Err("unsupported checkcast")}
+                expect(&mut s,Value::Registered)?;s.push(Value::Registered);
+            }
+            0xac|0xb0|0xb1=>{
+                if !r.done(){return Err("trailing code after return")}
+                let result=match (op,ret){
+                    (0xb1,None)=>None,
+                    (0xac,Some(Kind::Int))=>Some(pop(&mut s)?),
+                    (0xb0,Some(Kind::Item|Kind::Key|Kind::Id|Kind::Text))=>Some(pop(&mut s)?),
+                    _=>return Err("invalid return type")
+                };
+                if !s.is_empty() || result.as_ref().is_some_and(|x|!ret.is_some_and(|k|k.accepts(x))) {
+                    return Err("invalid return stack")
+                }
+                return Ok(result)
+            }
             _=>return Err("unsupported instruction")
         }
-        if s.len()>limit{return Err("operand stack limit")}
+        if s.len()>method.stack{return Err("operand stack limit")}
     }
     Err("missing return")
 }
-/// Accept only a plain initializer class with exactly a trivial constructor and onInitialize.
+}
+/// Recognize one initializer, optional same-class helpers and final registered item fields.
 pub fn translate(bytes:&[u8],class:&str,namespace:&str)->Result<Vec<Item>>{
     if bytes.len()>LIMIT{return Err("class too large")}
     let mut r=Reader::new(bytes);
@@ -205,21 +310,42 @@ pub fn translate(bytes:&[u8],class:&str,namespace:&str)->Result<Vec<Item>>{
     let p=Pool::read(&mut r)?;
     let flags=r.u16()?;
     if flags & !0x0031 !=0||flags&1==0||p.class(r.u16()?)?!=class||p.class(r.u16()?)?!=OBJECT{return Err("unsupported initializer class")}
-    if r.u16()?!=1||p.class(r.u16()?)?!=MOD||r.u16()?!=0||r.u16()?!=2{return Err("unsupported interfaces, fields or methods")}
-    let mut ctor=false;let mut items=None;
-    for _ in 0..2{
+    if r.u16()?!=1||p.class(r.u16()?)?!=MOD{return Err("unsupported interfaces")}
+    let field_count=r.u16()?;
+    if field_count>64{return Err("field limit")}
+    let mut fields=Vec::new();
+    for _ in 0..field_count{
         let access=r.u16()?;
         let name=p.utf(r.u16()?)?;
         let desc=p.utf(r.u16()?)?;
-        if access!=1||desc!="()V"{return Err("unsupported method signature")}
+        // Only static final plain Item fields; no arbitrary field types, attributes or writes.
+        if !matches!(access,0x0018|0x0019|0x001a|0x001c) || name.is_empty() ||
+            desc!="Lnet/minecraft/world/item/Item;" || r.u16()?!=0 ||
+            fields.iter().any(|(n,_)|*n==name){return Err("unsupported item field")}
+        fields.push((name,None));
+    }
+    let method_count=r.u16()?;
+    if !(2..=19).contains(&method_count){return Err("method count limit")}
+    let mut ctor=false;let mut main=None;let mut clinit=None;let mut helpers:Vec<Method<'_>>=Vec::new();
+    for _ in 0..method_count{
+        let access=r.u16()?;
+        let name=p.utf(r.u16()?)?;
+        let desc=p.utf(r.u16()?)?;
         let (bytes,stack,locals)=code(&mut r,&p)?;
+        let method=Method{name,desc,bytes,stack,locals};
         match name {
-            "<init>" if !ctor=>{
+            "<init>" if !ctor&&access==1&&desc=="()V"=>{
                 let mut c=Reader::new(bytes);
                 if c.u8()?!=0x2a||c.u8()?!=0xb7||p.member(c.u16()?,10)?!=(OBJECT,"<init>","()V")||c.u8()?!=0xb1||!c.done()||stack<1||locals<1{return Err("nontrivial constructor")}
                 ctor=true;
             }
-            "onInitialize" if items.is_none()=>items=Some(init(bytes,&p,stack,locals,namespace)?),
+            "onInitialize" if main.is_none()&&access==1&&desc=="()V"=>main=Some(method),
+            "<clinit>" if clinit.is_none()&&access==0x0008&&desc=="()V"=>clinit=Some(method),
+            name if !name.is_empty()&&!name.starts_with('<')&&name!="onInitialize"&&matches!(access,0x0008|0x0009|0x000a|0x000c)=>{
+                signature(desc)?;
+                if helpers.len()>=16||helpers.iter().any(|m|m.name==name && m.desc==desc){return Err("duplicate or too many helpers")}
+                helpers.push(method);
+            }
             _=>return Err("unsupported method")
         }
     }
@@ -242,7 +368,14 @@ pub fn translate(bytes:&[u8],class:&str,namespace:&str)->Result<Vec<Item>>{
         if !info.done(){return Err("invalid class attribute")}
     }
     if !ctor||!r.done(){return Err("invalid class structure")}
-    items.ok_or("no initializer")
+    let main=main.ok_or("no initializer")?;
+    let used=vec![false;helpers.len()];
+    let mut vm=Vm{p:&p,class,namespace,helpers,fields,items:Vec::new(),used,budget:32_768};
+    if let Some(m)=clinit{vm.run(m,Vec::new(),0)?;}
+    if vm.fields.iter().any(|(_,v)|v.is_none()){return Err("uninitialized item field")}
+    vm.run(main,Vec::new(),0)?;
+    if vm.items.is_empty()||vm.used.iter().any(|v|!*v){return Err("no registrations or unused helper")}
+    Ok(vm.items)
 }
 
 
@@ -313,6 +446,33 @@ pub(crate) const PROBE_CLASS: &[u8] = &[
 mod tests {
     use super::*;
     #[test]
+    fn helper_fields_and_rejections() {
+        let Ok(dir)=std::env::var("FABRIC_PROBE_CLASSES") else{return};
+        let bytes=|name:&str|std::fs::read(std::path::Path::new(&dir).join(format!("{name}.class"))).unwrap();
+        let good=bytes("HelperProbe");
+        assert_eq!(translate(&good,"bridgeprobe/HelperProbe","jar_helper_probe").unwrap(),vec![
+            Item{path:"cobalt_chip".into(),stack:21},
+            Item{path:"amber_chip".into(),stack:64},
+            Item{path:"jade_chip".into(),stack:10},
+        ]);
+        for name in ["Recursive","UnsupportedHelper","DuplicateHelper","MutableField","UnusedHelper",
+            "ForeignHelper","BadHelperStack","NoFieldInit","InstanceHelper"] {
+            assert!(translate(&bytes(name),&format!("bridgeprobe/{name}"),"jar_helper_probe").is_err(),"{name}");
+        }
+        for n in 0..good.len(){
+            assert!(translate(&good[..n],"bridgeprobe/HelperProbe","jar_helper_probe").is_err(),"{n}");
+        }
+        // Deterministic mutations must not panic, including the new call/field paths.
+        let mut state=0x12345678u32;
+        for _ in 0..25_000{
+            state^=state<<13; state^=state>>17; state^=state<<5;
+            let mut mutated=good.clone();
+            let idx=(state as usize)%mutated.len();
+            mutated[idx]^=(state>>24) as u8;
+            let _=translate(&mutated,"bridgeprobe/HelperProbe","jar_helper_probe");
+        }
+    }
+    #[test]
     fn rejects_invalid_input() {
         for data in [&[][..], &[0xca,0xfe,0xba,0xbe][..], &[0;64][..]] {
             assert!(translate(data,"bridgeprobe/Probe","jar_probe").is_err());
@@ -335,3 +495,4 @@ mod tests {
         for n in 0..good.len(){assert!(translate(&good[..n],"bridgeprobe/Probe","jar_probe").is_err(),"{n}");}
     }
 }
+
