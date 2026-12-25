@@ -205,7 +205,7 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
         if total > LIMIT || entry.enclosed_name().is_none() || entry.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000) {
             return Err(io::Error::other("Unsafe or oversized JAR"));
         }
-        let name = entry.name();
+        let name = entry.name().map_err(|_| io::Error::other("Invalid JAR filename"))?;
         if !entry.is_dir() && (name.starts_with("assets/") || name.starts_with("data/")) {
             if name.split('/').count() < 3 || name.contains(['\\', ':'])
                 || name.split('/').any(|s| s.is_empty() || s.ends_with(['.', ' ']))
