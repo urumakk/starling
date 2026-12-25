@@ -226,15 +226,27 @@ fn translate_fabric_items<R: io::Read + io::Seek>(
     }
     let class = class.replace('.', "/");
     let class_file = format!("{class}.class");
-    if names.iter().filter(|n| n.ends_with(".class")).count() != 1
+    let class_entries=names.iter().filter(|n|n.ends_with(".class")).collect::<Vec<_>>();
+    if class_entries.is_empty() || class_entries.len()>fabric_item_bridge::ARCHIVE_CLASS_LIMIT
         || !names.contains(&class_file)
     {
-        return Err("multiple or missing classes");
+        return Err("missing entrypoint or too many classes");
     }
-    let mut bytes = Vec::new();
-    archive.by_name(&class_file).map_err(|_| "missing class")?
-        .take(1_048_577).read_to_end(&mut bytes).map_err(|_| "cannot read class")?;
-    let items = fabric_item_bridge::translate(&bytes, &class, id)?;
+    let mut total=0usize;
+    let mut classes=Vec::with_capacity(class_entries.len());
+    for entry in class_entries {
+        let name=entry.strip_suffix(".class").ok_or("invalid class path")?;
+        let remaining=fabric_item_bridge::ARCHIVE_CODE_LIMIT.checked_sub(total).ok_or("archive code limit")?;
+        let limit=remaining.min(fabric_item_bridge::CLASS_LIMIT);
+        let mut bytes=Vec::new();
+        archive.by_name(entry).map_err(|_| "missing class")?
+            .take((limit+1) as u64).read_to_end(&mut bytes).map_err(|_| "cannot read class")?;
+        if bytes.len()>limit{return Err("archive or class code limit")}
+        total+=bytes.len();
+        classes.push((name,bytes));
+    }
+    let inputs=classes.iter().map(|(name,bytes)|(*name,bytes.as_slice())).collect::<Vec<_>>();
+    let items = fabric_item_bridge::translate_classes(&inputs, &class, id)?;
     for item in &items {
         let path = format!("assets/{id}/items/{}.json", item.path);
         let mut model = Vec::new();
@@ -833,6 +845,27 @@ mod tests {
     }
 
     #[test]
+    fn fabric_layer_imports_multi_class_probe() {
+        // Reuse the generated javac fixture (tools/make_fabric_probe.py).
+        let Ok(probe_dir)=std::env::var("FABRIC_PROBE_CLASSES") else{return};
+        let jar=Path::new(&probe_dir).join("Jar-MultiClass-Probe-1.0.0.jar");
+        let dir=scratch("fabric-multiclass");
+        let places=Places{game:dir.clone(),resources:dir.join("resources")};
+        let result=install(&jar,"Jar-MultiClass-Probe-1.0.0.jar",&places).unwrap();
+        assert!(result.message.contains("4 plain items translated"),"{}",result.message);
+        let path=result.path.unwrap();
+        let package=sunrise_mod_package::Package::read(&path).unwrap();
+        let content=sunrise_mod_package::content::Content::read(&path,&package.manifest).unwrap();
+        let expected=[("cobalt_chip",21),("amber_chip",64),("jade_chip",10),("onyx_chip",7)];
+        assert_eq!(content.items.len(),expected.len());
+        for (name,count) in expected {
+            assert!(content.items.iter().any(|item|item.id==format!("jar_multi_probe:{name}")
+                && item.max_stack_size==Some(count)));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn fabric_layer_requires_resources_and_keeps_the_original_external() {
         let dir = scratch("fabric-layer");
         let jar = dir.join("test.jar");
@@ -1173,4 +1206,5 @@ mod tests {
         assert!(places.game.join("resourcepacks/pack.zip").is_file());
     }
 }
+
 

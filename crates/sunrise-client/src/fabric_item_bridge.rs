@@ -1,4 +1,4 @@
-//! Bounded, opt-in recognition of straight-line Fabric item registrations and same-class helpers.
+//! Bounded, opt-in recognition of straight-line Fabric item registrations across a closed set of mod classes.
 //! No JVM, reflection, native code, or arbitrary method execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
@@ -6,7 +6,9 @@ pub struct Item {
     pub stack: u8,
 }
 type Result<T> = std::result::Result<T, &'static str>;
-const LIMIT: usize = 1_048_576;
+pub(crate) const CLASS_LIMIT: usize = 1_048_576;
+pub(crate) const ARCHIVE_CLASS_LIMIT: usize = 16;
+pub(crate) const ARCHIVE_CODE_LIMIT: usize = 4 * 1_048_576;
 const OBJECT: &str = "java/lang/Object";
 const MOD: &str = "net/fabricmc/api/ModInitializer";
 const ID: &str = "net/minecraft/resources/Identifier";
@@ -142,17 +144,65 @@ fn signature(desc:&str)->Result<(Vec<Kind>,Option<Kind>)>{
     };
     Ok((kinds,ret))
 }
-#[derive(Clone, Copy)]
-struct Method<'a>{name:&'a str,desc:&'a str,bytes:&'a [u8],stack:usize,locals:usize}
-struct Vm<'a>{
-    p:&'a Pool,class:&'a str,namespace:&'a str,helpers:Vec<Method<'a>>,
-    fields:Vec<(&'a str,Option<Value>)>,items:Vec<Item>,used:Vec<bool>,budget:usize,
+struct Method<'a>{name:String,desc:String,access:u16,bytes:&'a [u8],stack:usize,locals:usize}
+struct Field{name:String,desc:String,access:u16,initial:Option<Value>}
+struct Class<'a>{
+    name:&'a str,access:u16,p:Pool,fields:Vec<Field>,
+    main:Option<Method<'a>>,clinit:Option<Method<'a>>,helpers:Vec<Method<'a>>,
 }
-impl<'a> Vm<'a>{
-fn run(&mut self,method:Method<'a>,args:Vec<Value>,depth:usize)->Result<Option<Value>>{
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase { New, Initializing, Ready }
+struct ClassState{phase:Phase,fields:Vec<Option<Value>>,used:Vec<bool>}
+struct Vm<'classes,'code>{
+    classes:&'classes [Class<'code>],namespace:&'classes str,
+    states:Vec<ClassState>,items:Vec<Item>,budget:usize,
+}
+fn package(class:&str)->&str { class.rsplit_once('/').map_or("",|(p,_)|p) }
+fn class_name_ok(class:&str)->bool {
+    !class.is_empty() && class.len()<=256 &&
+    class.split('/').all(|n| {
+        let mut b=n.bytes();
+        b.next().is_some_and(|v|v.is_ascii_alphabetic()||v==b'_'||v==b'$') &&
+            b.all(|v|v.is_ascii_alphanumeric()||v==b'_'||v==b'$')
+    }) && !["java/","javax/","jdk/","sun/","com/sun/","net/minecraft/","net/fabricmc/","org/spongepowered/"]
+        .iter().any(|p|class.starts_with(p))
+}
+impl<'classes,'code> Vm<'classes,'code>{
+fn class_index(&self,caller:usize,owner:&str)->Result<usize>{
+    let index=self.classes.iter().position(|c|c.name==owner).ok_or("unresolved mod class")?;
+    let target=&self.classes[index];
+    if index!=caller && target.access&1==0 && package(target.name)!=package(self.classes[caller].name){
+        return Err("inaccessible mod class")
+    }
+    Ok(index)
+}
+fn member_access(&self,caller:usize,target:usize,access:u16)->Result<()>{
+    if caller==target || access&1!=0 ||
+        (access&2==0 && package(self.classes[caller].name)==package(self.classes[target].name)){
+        Ok(())
+    }else{Err("inaccessible mod member")}
+}
+fn initialize(&mut self,index:usize,caller:Option<usize>,depth:usize)->Result<()>{
+    if depth>=8{return Err("class initialization depth")}
+    match self.states[index].phase{
+        Phase::Ready=>return Ok(()),
+        Phase::Initializing if caller==Some(index)=>return Ok(()),
+        Phase::Initializing=>return Err("cyclic class initialization"),
+        Phase::New=>{}
+    }
+    self.states[index].phase=Phase::Initializing;
+    let classes=self.classes;
+    if let Some(m)=classes[index].clinit.as_ref(){self.run(index,m,Vec::new(),depth)?;}
+    if self.states[index].fields.iter().any(|v|v.is_none()){return Err("uninitialized item field")}
+    self.states[index].phase=Phase::Ready;
+    Ok(())
+}
+fn run(&mut self,class_idx:usize,method:&Method<'code>,args:Vec<Value>,depth:usize)->Result<Option<Value>>{
     if depth>=8{return Err("helper call depth")}
-    let p=self.p;
-    let (types,ret)=signature(method.desc)?;
+    let classes=self.classes;
+    let class=&classes[class_idx];
+    let p=&class.p;
+    let (types,ret)=signature(&method.desc)?;
     if method.name=="onInitialize" {
         if !args.is_empty()||!types.is_empty(){return Err("initializer arguments")}
     }else if args.len()!=types.len() || !args.iter().zip(types).all(|(v,t)|t.accepts(v)){
@@ -200,21 +250,27 @@ fn run(&mut self,method:Method<'a>,args:Vec<Value>,depth:usize)->Result<Option<V
             0xb2=>match p.member(r.u16()?,9)?{
                 (REGISTRIES,"ITEM","Lnet/minecraft/resources/ResourceKey;")=>s.push(Value::ItemRegistryKey),
                 (BUILTIN,"ITEM","Lnet/minecraft/core/DefaultedRegistry;"|"Lnet/minecraft/core/Registry;")=>s.push(Value::ItemRegistry),
-                (owner,name,"Lnet/minecraft/world/item/Item;") if owner==self.class=>{
-                    let value=self.fields.iter().find(|(n,_)|*n==name)
-                        .and_then(|(_,v)|v.clone()).ok_or("uninitialized item field")?;
+                (owner,name,desc @ ("Lnet/minecraft/world/item/Item;"|"Ljava/lang/String;"|"I"))=>{
+                    let target=self.class_index(class_idx,owner)?;
+                    let idx=classes[target].fields.iter().position(|f|f.name==name&&f.desc==desc)
+                        .ok_or("unknown mod field")?;
+                    self.member_access(class_idx,target,classes[target].fields[idx].access)?;
+                    self.initialize(target,Some(class_idx),depth+1)?;
+                    let value=self.states[target].fields[idx].clone().ok_or("uninitialized mod field")?;
                     s.push(value);
                 }
                 _=>return Err("unsupported field")
             },
             0xb3=>{
                 let (owner,name,desc)=p.member(r.u16()?,9)?;
-                if owner!=self.class || desc!="Lnet/minecraft/world/item/Item;" || method.name!="<clinit>" {
+                if owner!=class.name || desc!="Lnet/minecraft/world/item/Item;" || method.name!="<clinit>" {
                     return Err("unsupported field store")
                 }
                 expect(&mut s,Value::Registered)?;
-                let (_,v)=self.fields.iter_mut().find(|(n,_)|*n==name).ok_or("unknown item field")?;
-                if v.replace(Value::Registered).is_some(){return Err("duplicate item field assignment")}
+                let idx=class.fields.iter().position(|f|f.name==name&&f.desc==desc).ok_or("unknown item field")?;
+                if self.states[class_idx].fields[idx].replace(Value::Registered).is_some(){
+                    return Err("duplicate item field assignment")
+                }
             },
             0xbb=>match p.class(r.u16()?)?{PROPS=>s.push(Value::NewProps),ITEM=>s.push(Value::NewItem),_=>return Err("unsupported allocation")},
             0xb7=>match p.member(r.u16()?,10)?{
@@ -260,10 +316,12 @@ fn run(&mut self,method:Method<'a>,args:Vec<Value>,depth:usize)->Result<Option<V
                         if self.items.len()>=64||self.items.iter().any(|i|i.path==path){return Err("duplicate or too many items")}
                         self.items.push(Item{path,stack});s.push(Value::Registered);
                     }
-                    (owner,name,desc) if owner==self.class && p.member(n,10).is_ok()=>{
-                        let idx=self.helpers.iter().position(|m|m.name==name&&m.desc==desc)
-                            .ok_or("unsupported same-class call")?;
-                        let callee=self.helpers[idx];
+                    (owner,name,desc) if p.member(n,10).is_ok()=>{
+                        let target=self.class_index(class_idx,owner)?;
+                        let idx=classes[target].helpers.iter().position(|m|m.name==name&&m.desc==desc)
+                            .ok_or("unsupported static helper call")?;
+                        let callee=&classes[target].helpers[idx];
+                        self.member_access(class_idx,target,callee.access)?;
                         let (kinds,_)=signature(desc)?;
                         let mut args=Vec::with_capacity(kinds.len());
                         for kind in kinds.iter().rev(){
@@ -272,8 +330,9 @@ fn run(&mut self,method:Method<'a>,args:Vec<Value>,depth:usize)->Result<Option<V
                             args.push(arg);
                         }
                         args.reverse();
-                        self.used[idx]=true;
-                        if let Some(value)=self.run(callee,args,depth+1)?{s.push(value);}
+                        self.initialize(target,Some(class_idx),depth+1)?;
+                        self.states[target].used[idx]=true;
+                        if let Some(value)=self.run(target,callee,args,depth+1)?{s.push(value);}
                     }
                     _=>return Err("unsupported static call")
                 }
@@ -302,44 +361,62 @@ fn run(&mut self,method:Method<'a>,args:Vec<Value>,depth:usize)->Result<Option<V
     Err("missing return")
 }
 }
-/// Recognize one initializer, optional same-class helpers and final registered item fields.
-pub fn translate(bytes:&[u8],class:&str,namespace:&str)->Result<Vec<Item>>{
-    if bytes.len()>LIMIT{return Err("class too large")}
+// Parse a closed set of plain classes. Only the designated entrypoint implements ModInitializer.
+fn parse_class<'a>(bytes:&'a [u8],class:&'a str,entry:bool)->Result<Class<'a>>{
+    if bytes.len()>CLASS_LIMIT{return Err("class too large")}
+    if !class_name_ok(class){return Err("invalid or reserved class name")}
     let mut r=Reader::new(bytes);
     if r.u32()?!=0xcafebabe||r.u16()?!=0||!(52..=70).contains(&r.u16()?){return Err("unsupported class version")}
     let p=Pool::read(&mut r)?;
     let flags=r.u16()?;
-    if flags & !0x0031 !=0||flags&1==0||p.class(r.u16()?)?!=class||p.class(r.u16()?)?!=OBJECT{return Err("unsupported initializer class")}
-    if r.u16()?!=1||p.class(r.u16()?)?!=MOD{return Err("unsupported interfaces")}
+    if flags & !0x0031 !=0||(entry&&flags&1==0)||p.class(r.u16()?)?!=class||p.class(r.u16()?)?!=OBJECT {
+        return Err("unsupported mod class")
+    }
+    let interfaces=r.u16()?;
+    if entry {
+        if interfaces!=1||p.class(r.u16()?)?!=MOD{return Err("unsupported entrypoint interfaces")}
+    } else if interfaces!=0{return Err("unsupported helper interfaces")}
     let field_count=r.u16()?;
     if field_count>64{return Err("field limit")}
-    let mut fields=Vec::new();
+    let mut fields:Vec<Field>=Vec::new();
     for _ in 0..field_count{
         let access=r.u16()?;
         let name=p.utf(r.u16()?)?;
         let desc=p.utf(r.u16()?)?;
-        // Only static final plain Item fields; no arbitrary field types, attributes or writes.
         if !matches!(access,0x0018|0x0019|0x001a|0x001c) || name.is_empty() ||
-            desc!="Lnet/minecraft/world/item/Item;" || r.u16()?!=0 ||
-            fields.iter().any(|(n,_)|*n==name){return Err("unsupported item field")}
-        fields.push((name,None));
+            fields.iter().any(|f|f.name==name){return Err("unsupported mod field")}
+        let attributes=r.u16()?;
+        let initial=match desc {
+            "Lnet/minecraft/world/item/Item;" if attributes==0=>None,
+            "I"|"Ljava/lang/String;" if attributes==1=>{
+                // Only literal JVM ConstantValue, never computed/static mutable values.
+                if p.utf(r.u16()?)?!="ConstantValue"||r.u32()?!=2{return Err("unsupported constant field")}
+                let value=p.constant(r.u16()?)?;
+                if !matches!((desc,&value),("I",Value::Int(_))|("Ljava/lang/String;",Value::Text(_))){
+                    return Err("constant field type mismatch")
+                }
+                Some(value)
+            }
+            _=>return Err("unsupported mod field type")
+        };
+        fields.push(Field{name:name.into(),desc:desc.into(),access,initial});
     }
     let method_count=r.u16()?;
-    if !(2..=19).contains(&method_count){return Err("method count limit")}
+    if !(1..=19).contains(&method_count){return Err("method count limit")}
     let mut ctor=false;let mut main=None;let mut clinit=None;let mut helpers:Vec<Method<'_>>=Vec::new();
     for _ in 0..method_count{
         let access=r.u16()?;
         let name=p.utf(r.u16()?)?;
         let desc=p.utf(r.u16()?)?;
         let (bytes,stack,locals)=code(&mut r,&p)?;
-        let method=Method{name,desc,bytes,stack,locals};
+        let method=Method{name:name.into(),desc:desc.into(),access,bytes,stack,locals};
         match name {
-            "<init>" if !ctor&&access==1&&desc=="()V"=>{
+            "<init>" if !ctor&&desc=="()V"&&((entry&&access==1)||(!entry&&matches!(access,0|1|2|4)))=>{
                 let mut c=Reader::new(bytes);
                 if c.u8()?!=0x2a||c.u8()?!=0xb7||p.member(c.u16()?,10)?!=(OBJECT,"<init>","()V")||c.u8()?!=0xb1||!c.done()||stack<1||locals<1{return Err("nontrivial constructor")}
                 ctor=true;
             }
-            "onInitialize" if main.is_none()&&access==1&&desc=="()V"=>main=Some(method),
+            "onInitialize" if entry&&main.is_none()&&access==1&&desc=="()V"=>main=Some(method),
             "<clinit>" if clinit.is_none()&&access==0x0008&&desc=="()V"=>clinit=Some(method),
             name if !name.is_empty()&&!name.starts_with('<')&&name!="onInitialize"&&matches!(access,0x0008|0x0009|0x000a|0x000c)=>{
                 signature(desc)?;
@@ -367,15 +444,39 @@ pub fn translate(bytes:&[u8],class:&str,namespace:&str)->Result<Vec<Item>>{
         }
         if !info.done(){return Err("invalid class attribute")}
     }
-    if !ctor||!r.done(){return Err("invalid class structure")}
-    let main=main.ok_or("no initializer")?;
-    let used=vec![false;helpers.len()];
-    let mut vm=Vm{p:&p,class,namespace,helpers,fields,items:Vec::new(),used,budget:32_768};
-    if let Some(m)=clinit{vm.run(m,Vec::new(),0)?;}
-    if vm.fields.iter().any(|(_,v)|v.is_none()){return Err("uninitialized item field")}
-    vm.run(main,Vec::new(),0)?;
-    if vm.items.is_empty()||vm.used.iter().any(|v|!*v){return Err("no registrations or unused helper")}
+    if !ctor||!r.done()||(entry&&main.is_none()){return Err("invalid class structure")}
+    Ok(Class{name:class,access:flags,p,fields,main,clinit,helpers})
+}
+
+/// Translate one entrypoint and a bounded closed archive of plain mod classes.
+/// All code is symbolically evaluated; unsupported calls, inaccessible references, cycles
+/// between static initializers, unvisited classes and unused helpers reject the entire result.
+pub fn translate_classes(inputs:&[(&str,&[u8])],entrypoint:&str,namespace:&str)->Result<Vec<Item>>{
+    if inputs.is_empty()||inputs.len()>ARCHIVE_CLASS_LIMIT{return Err("archive class limit")}
+    let mut total=0usize;
+    let mut classes=Vec::with_capacity(inputs.len());
+    for &(name,bytes) in inputs{
+        total=total.checked_add(bytes.len()).ok_or("archive code size overflow")?;
+        if total>ARCHIVE_CODE_LIMIT{return Err("archive code limit")}
+        if classes.iter().any(|c:&Class<'_>|c.name==name){return Err("duplicate mod class")}
+        classes.push(parse_class(bytes,name,name==entrypoint)?);
+    }
+    let root=classes.iter().position(|c|c.name==entrypoint).ok_or("missing entrypoint class")?;
+    let states=classes.iter().map(|c|ClassState{
+        phase:Phase::New,fields:c.fields.iter().map(|f|f.initial.clone()).collect(),used:vec![false;c.helpers.len()]
+    }).collect();
+    let mut vm=Vm{classes:&classes,namespace,states,items:Vec::new(),budget:32_768};
+    vm.initialize(root,None,0)?;
+    vm.run(root,classes[root].main.as_ref().ok_or("no initializer")?,Vec::new(),0)?;
+    if vm.items.is_empty()||vm.states.iter().any(|s|s.phase!=Phase::Ready||s.used.iter().any(|v|!*v)){
+        return Err("no registrations, unused class or unused helper")
+    }
     Ok(vm.items)
+}
+
+#[cfg(test)]
+fn translate(bytes:&[u8],class:&str,namespace:&str)->Result<Vec<Item>>{
+    translate_classes(&[(class,bytes)],class,namespace)
 }
 
 
@@ -445,6 +546,103 @@ pub(crate) const PROBE_CLASS: &[u8] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn private_member(bytes:&[u8],target:&str,field:bool)->Vec<u8>{
+        // Change only access flags in a valid javac fixture, to exercise linkage visibility.
+        let mut r=Reader::new(bytes);
+        r.take(8).unwrap();
+        let pool=Pool::read(&mut r).unwrap();
+        r.take(6).unwrap();
+        let n=r.u16().unwrap();
+        r.take(n as usize*2).unwrap();
+        for is_field in [true,false]{
+            for _ in 0..r.u16().unwrap(){
+                let offset=r.pos;
+                let access=r.u16().unwrap();
+                let name=pool.utf(r.u16().unwrap()).unwrap();
+                r.u16().unwrap();
+                if is_field==field && name==target{
+                    let mut out=bytes.to_vec();
+                    let private=(access&!0x0007)|0x0002;
+                    out[offset..offset+2].copy_from_slice(&private.to_be_bytes());
+                    return out
+                }
+                for _ in 0..r.u16().unwrap(){
+                    r.u16().unwrap();
+                    let len=r.u32().unwrap() as usize;
+                    r.take(len).unwrap();
+                }
+            }
+        }
+        panic!("missing fixture member {target}");
+    }
+    #[test]
+    fn multi_class_linking_and_initialization(){
+        let Ok(dir)=std::env::var("FABRIC_PROBE_CLASSES") else{return};
+        let read=|name:&str|std::fs::read(std::path::Path::new(&dir).join(format!("{name}.class"))).unwrap();
+        let names=["bridgeprobe/MultiProbe","bridgeprobe/ModItems","bridgeprobe/factory/ItemFactory","bridgeprobe/factory/Keys"];
+        let code=names.map(read);
+        let inputs=names.iter().zip(&code).map(|(n,b)|(*n,b.as_slice())).collect::<Vec<_>>();
+        let entry=names[0];
+        let namespace="jar_multi_probe";
+        let expected=vec![
+            Item{path:"cobalt_chip".into(),stack:21},Item{path:"amber_chip".into(),stack:64},
+            Item{path:"jade_chip".into(),stack:10},Item{path:"onyx_chip".into(),stack:7},
+        ];
+        assert_eq!(translate_classes(&inputs,entry,namespace).unwrap(),expected);
+        // ZIP/class enumeration order must not influence JVM-style initialization order.
+        let mut reversed=inputs.clone(); reversed.reverse();
+        assert_eq!(translate_classes(&reversed,entry,namespace).unwrap(),expected);
+        assert!(translate_classes(&inputs[..3],entry,namespace).is_err());
+        assert!(translate_classes(&inputs,entry,"foreign").is_err());
+        let mut duplicate=inputs.clone();duplicate.push(inputs[1]);
+        assert!(translate_classes(&duplicate,entry,namespace).is_err());
+        let mut wrong=inputs.clone();wrong[1]=("bridgeprobe/Wrong",inputs[1].1);
+        assert!(translate_classes(&wrong,entry,namespace).is_err());
+        wrong[1]=("java/lang/ModItems",inputs[1].1);
+        assert!(translate_classes(&wrong,entry,namespace).is_err());
+        let empty=read("bridgeprobe/EmptyUtility");
+        let mut unused=inputs.clone();unused.push(("bridgeprobe/EmptyUtility",&empty));
+        assert!(translate_classes(&unused,entry,namespace).is_err());
+        assert!(translate_classes(&vec![inputs[0];ARCHIVE_CLASS_LIMIT+1],entry,namespace).is_err());
+        // A cross-package private method and a same-package private field must not be callable.
+        let private=private_member(&code[2],"register",false);
+        let mut hidden=inputs.clone();hidden[2]=(names[2],&private);
+        assert_eq!(translate_classes(&hidden,entry,namespace),Err("inaccessible mod member"));
+        let private=private_member(&code[1],"COBALT",true);
+        hidden=inputs.clone();hidden[1]=(names[1],&private);
+        assert_eq!(translate_classes(&hidden,entry,namespace),Err("inaccessible mod member"));
+        let mut nonpublic=code[2].clone();
+        let mut r=Reader::new(&nonpublic);r.take(8).unwrap();Pool::read(&mut r).unwrap();
+        let offset=r.pos;let access=r.u16().unwrap()&!1;
+        nonpublic[offset..offset+2].copy_from_slice(&access.to_be_bytes());
+        hidden=inputs.clone();hidden[2]=(names[2],&nonpublic);
+        assert_eq!(translate_classes(&hidden,entry,namespace),Err("inaccessible mod class"));
+        for group in [
+            ["bridgeprobe/CycleRoot","bridgeprobe/CycleA","bridgeprobe/CycleB"],
+            ["bridgeprobe/MethodCycleRoot","bridgeprobe/MethodCycleA","bridgeprobe/MethodCycleB"],
+        ]{
+            let bytes=group.map(read);
+            let set=group.iter().zip(&bytes).map(|(n,b)|(*n,b.as_slice())).collect::<Vec<_>>();
+            assert!(translate_classes(&set,group[0],namespace).is_err(),"{:?}",group);
+        }
+        for (idx,bytes) in code.iter().enumerate(){
+            for n in 0..bytes.len(){
+                let mut truncated=inputs.clone();
+                truncated[idx]=(names[idx],&bytes[..n]);
+                assert!(translate_classes(&truncated,entry,namespace).is_err());
+            }
+        }
+        let mut state=0x928d31d3u32;
+        for _ in 0..25_000{
+            state^=state<<13;state^=state>>17;state^=state<<5;
+            let cls=state as usize%code.len();
+            let mut mutated=code[cls].clone();
+            let idx=(state as usize>>8)%mutated.len();
+            mutated[idx]^=(state>>24) as u8;
+            let mut set=inputs.clone();set[cls]=(names[cls],&mutated);
+            let _=translate_classes(&set,entry,namespace);
+        }
+    }
     #[test]
     fn helper_fields_and_rejections() {
         let Ok(dir)=std::env::var("FABRIC_PROBE_CLASSES") else{return};
