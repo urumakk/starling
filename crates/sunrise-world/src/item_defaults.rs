@@ -315,6 +315,23 @@ pub fn shared(root: &Path) -> io::Result<Arc<ItemDefaults>> {
 /// larger one would turn negative (and lose its item) on the way out.
 pub const MAX_STACK_SIZE: i64 = i32::MAX as i64;
 
+// Preserve singletons and unusual custom limits. Only change vanilla stack tiers.
+fn bridge_stack_limit(size: i64) -> Option<i64> {
+    match size {
+        64 => Some(1024),
+        16 => Some(256),
+        _ => None,
+    }
+}
+
+#[test]
+fn bridge_preserves_singletons_and_custom_limits() {
+    assert_eq!(bridge_stack_limit(64), Some(1024));
+    assert_eq!(bridge_stack_limit(16), Some(256));
+    assert_eq!(bridge_stack_limit(1), None);
+    assert_eq!(bridge_stack_limit(7), None);
+}
+
 /// Vanilla's `ExtraCodecs.intRange(1, 99)` on a data pack's own value.
 const VANILLA_MAX_STACK_SIZE: i64 = 99;
 const STACK_SIZE: &str = "minecraft:max_stack_size";
@@ -430,10 +447,17 @@ impl ItemDefaults {
 
     /// Apply the registration-time event before the snapshot is shared.
     pub(crate) fn apply_native(&mut self, context: &LoadContext) {
+        let bridge = self.entries.contains_key("stackable_bridge:stack_rule");
         for (item, components) in &mut self.entries {
             let Value::Object(components) = components else {
                 continue;
             };
+            if bridge && item.starts_with("minecraft:") && !components.contains_key("minecraft:max_damage") {
+                let size = components.get(STACK_SIZE).and_then(Value::as_i64).unwrap_or(64);
+                if let Some(limit) = bridge_stack_limit(size) {
+                    components.insert(STACK_SIZE.into(), limit.into());
+                }
+            }
             let pack = components.get(STACK_SIZE).cloned();
             native_modify_default_components(context, item, components);
             // Hooks bypass the codec. Preserve removal, bound numeric sizes
