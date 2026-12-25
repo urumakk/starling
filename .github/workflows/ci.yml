@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       jar_bridge_only:
-        description: Run only the JVM-to-Rust translator differential tests
+        description: Run only the JVM-to-Rust and Fabric item bridge tests
         type: boolean
         default: false
 permissions:
@@ -46,6 +46,11 @@ jobs:
           rustc --version
           java --version
           python3 -m unittest discover -s tools -p 'test_java*.py' -v
+      - name: Verify bounded Fabric item bridge
+        run: |
+          python3 tools/make_fabric_probe.py "$RUNNER_TEMP/fabric-probe"
+          rustc --edition 2024 --test crates/sunrise-client/src/fabric_item_bridge.rs -o "$RUNNER_TEMP/fabric-item-tests"
+          FABRIC_PROBE_CLASSES="$RUNNER_TEMP/fabric-probe" "$RUNNER_TEMP/fabric-item-tests"
   # Two jobs, which build different things (clippy's checks, and the tests' builds) and so share no build output: side
   # by side a run takes the longer of them, about half of the one job's 43-47 minutes it was. Sunrise kept one job for
   # its organisation's shared runner pool; starling-client's holds 20 at once with Compile's builds.
