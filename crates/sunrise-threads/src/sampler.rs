@@ -620,7 +620,7 @@ impl Session {
             dropped: sum(|s| s.ring().map_or(0, |r| r.dropped.load(Relaxed))),
             handler_ns: (timed > 0)
                 .then(|| sum(|s| s.timed_ns.load(Relaxed)) as f64 / timed as f64),
-            unwind_ns: (self.unwound > 0).then(|| self.unwind_ns as f64 / self.unwound as f64),
+            unwind_ns: (self.unwound > 0).then_some(self.unwind_ns as f64 / self.unwound as f64),
         }
     }
 
