@@ -841,7 +841,7 @@ impl Source<'_> {
 /// turn an out-of-range Long into an unrelated positive count.
 pub fn checked_stack_int(tag: &Tag) -> Result<i32> {
     let value = number(tag)?;
-    if !value.is_finite() || value.fract() != 0.0 || value < 1.0 || value > f64::from(i32::MAX) {
+    if !value.is_finite() || value < 1.0 || value > f64::from(i32::MAX) {
         return Err("stack integer outside 1..=i32::MAX".into());
     }
     Ok(value as i32)
@@ -2270,6 +2270,22 @@ fn rgb(t: &Tag) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_stack_numbers_preserve_finite_fractional_input_and_bounds() {
+        assert_eq!(checked_stack_int(&Tag::Float(2.7_f32.to_bits())), Ok(2));
+        assert_eq!(checked_stack_int(&Tag::Double(3.9_f64.to_bits())), Ok(3));
+        assert_eq!(checked_stack_int(&Tag::Int(i32::MAX)), Ok(i32::MAX));
+        for tag in [
+            Tag::Int(0),
+            Tag::Int(-1),
+            Tag::Long(i64::from(i32::MAX) + 1),
+            Tag::Double(f64::NAN.to_bits()),
+            Tag::Double(f64::INFINITY.to_bits()),
+        ] {
+            assert!(checked_stack_int(&tag).is_err());
+        }
+    }
     fn parse(s: &str) -> Tag {
         sunrise_core::nbt::parse_snbt(s).unwrap().0
     }
