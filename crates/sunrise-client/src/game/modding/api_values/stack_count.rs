@@ -174,7 +174,7 @@ mod tests {
             zero_max_damage.try_into_engine_preserving_count(&items),
             Err(StackWriteError::InvalidMaximum)
         );
-        let mut malformed = oversized;
+        let mut malformed = ApiStack::new(key("minecraft:stick"), 100).unwrap();
         malformed
             .set_components([(JavaString::from("minecraft:max_stack_size"), Tag::Int(-1))].into())
             .unwrap();
