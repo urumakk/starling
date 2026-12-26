@@ -110,6 +110,8 @@ fn chest_model(offset: f32) -> ModelPart {
 }
 
 fn chest_renderer_with(kinds: Vec<Kind>) -> BlockEntityRenderer {
+    // This fixture supplies normal chest sprites, independent of the calendar date.
+    super::TEST_CHRISTMAS.set(Some(false));
     let models = HashMap::from([
         ("chest", chest_model(0.0)),
         ("double_chest_left", chest_model(1.0)),
