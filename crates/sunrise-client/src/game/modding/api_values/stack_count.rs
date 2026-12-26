@@ -146,11 +146,10 @@ mod tests {
         let key = |name| mod_api::__private::item_key(name).unwrap();
         let oversized = ApiStack::new(key("minecraft:stick"), u32::MAX).unwrap();
         assert_eq!(
-            oversized
-                .try_into_engine_preserving_count(&items)
-                .unwrap()
-                .count,
-            u32::MAX
+            oversized.try_into_engine_preserving_count(&items),
+            Err(StackWriteError::CountExceeded {
+                maximum: i32::MAX as u32,
+            })
         );
         assert_eq!(
             oversized.try_into_engine(&items),
