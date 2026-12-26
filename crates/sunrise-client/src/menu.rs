@@ -27,7 +27,7 @@ pub use models::{
 };
 mod slot_context;
 use equippable::limit_slot_max_for;
-pub use slot_context::{LiveSlotRules, apply_menu_slot_rules, lan_container};
+pub use slot_context::{LiveSlotRules, apply_menu_slot_rules_with_policy, lan_container};
 use std::{collections::HashMap, sync::Arc};
 
 mod bundle;
@@ -541,8 +541,6 @@ pub(crate) const PLAYER: usize = 0;
 pub(crate) const MAIN: usize = 1;
 const GRID: usize = 2;
 const RESULT: usize = 3;
-/// `Container.getMaxStackSize`.
-const CONTAINER_MAX: u32 = 99;
 /// `Inventory.SLOT_OFFHAND`: the off hand's slot in the player's inventory.
 pub const OFFHAND: usize = 40;
 
@@ -702,7 +700,7 @@ fn vanilla_may_place_for_role(
     }
 }
 
-fn vanilla_slot_max_for_role(kind: Kind, slot: Slot, stack: &ItemStack) -> u32 {
+fn vanilla_slot_max_for_role(kind: Kind, slot: Slot, stack: &ItemStack, container_max: u32) -> u32 {
     match slot.role {
         Role::Armor(_)
         | Role::MountEquip(_)
@@ -712,7 +710,7 @@ fn vanilla_slot_max_for_role(kind: Kind, slot: Slot, stack: &ItemStack) -> u32 {
         // The lectern's bookAccess holds one.
         Role::Plain if kind == Kind::Lectern && slot.container == MAIN => 1,
         Role::Fuel if Menu::is_bucket(stack) => 1,
-        Role::Mod | Role::ModResult => CONTAINER_MAX,
+        Role::Mod | Role::ModResult => container_max,
         // `Container.getMaxStackSize` is vanilla's 99, which no data pack's
         // item reaches; a native mod's item may, and its own size is the cap.
         _ => u32::MAX,
@@ -1888,11 +1886,14 @@ impl Menu {
         stack: &ItemStack,
     ) -> (bool, bool, u32) {
         let place = self.vanilla_may_place_with(env, can_equip, s, stack);
-        let (max, item_max) = (self.vanilla_slot_max(s, stack), Self::max_stack(env, stack));
+        let (max, item_max) = (
+            self.vanilla_slot_max(env, s, stack),
+            Self::max_stack(env, stack),
+        );
         let Some(id) = self.registry_id() else {
             return (place, true, max.min(item_max));
         };
-        slot_context::apply_menu_slot_rules(
+        slot_context::apply_menu_slot_rules_with_policy(
             env.slot_rules,
             id,
             self.state.slots[s].index,
@@ -1900,6 +1901,7 @@ impl Menu {
             self.slot_context(env, s),
             (place, true, max),
             item_max,
+            env.items.stack_policy(),
         )
     }
 
@@ -1916,8 +1918,13 @@ impl Menu {
         self.limit_slot_max(s, max)
     }
 
-    fn vanilla_slot_max(&self, s: usize, stack: &ItemStack) -> u32 {
-        vanilla_slot_max_for_role(self.state.kind, self.state.slots[s], stack)
+    fn vanilla_slot_max(&self, env: &Env, s: usize, stack: &ItemStack) -> u32 {
+        vanilla_slot_max_for_role(
+            self.state.kind,
+            self.state.slots[s],
+            stack,
+            env.items.stack_policy().container_max(),
+        )
     }
 
     /// `Container.setItem` (a grid change recomputes the result).

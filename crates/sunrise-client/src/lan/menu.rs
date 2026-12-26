@@ -27,6 +27,16 @@ pub trait Rules {
     /// The enchantment definitions: what keeps worn armour on (`PREVENT_ARMOR_CHANGE`).
     fn enchantments(&self) -> &Enchantments;
     fn max_stack(&self, item: &str) -> u32;
+    fn stack_max(&self, stack: &ItemStack) -> u32 {
+        if stack.data().is_some_and(|data| {
+            data.other("minecraft:max_stack_size").is_some()
+                || data.other("!minecraft:max_stack_size").is_some()
+        }) {
+            crate::items::item_max_stack(self.items(), stack)
+        } else {
+            self.max_stack(&stack.item).max(1)
+        }
+    }
     /// `Slot.mayPickup`: whether the stack in menu slot `slot` may be taken
     /// out. A block container's slots and the player's own allow it; a mod's
     /// menu can refuse.
@@ -833,7 +843,7 @@ impl View<'_> {
         } else {
             u32::MAX
         };
-        let item_max = rules.max_stack(&stack.item).max(1);
+        let item_max = rules.stack_max(stack);
         let Some(menu) = self
             .guest
             .menu
@@ -844,7 +854,7 @@ impl View<'_> {
         };
         let (index, mut context) = self.slot_context(i);
         context.staged_slot = Some((context.container, index, held));
-        let (place, pickup, max) = crate::menu::apply_menu_slot_rules(
+        let (place, pickup, max) = crate::menu::apply_menu_slot_rules_with_policy(
             rules.slot_rules(),
             &menu.registry_id,
             index,
@@ -852,6 +862,7 @@ impl View<'_> {
             context,
             (own, true, max),
             item_max,
+            rules.items().stack_policy(),
         );
         // A scoped rule may not admit what the declaration's admission rule refuses.
         (place && admission, pickup, max)
@@ -1065,14 +1076,15 @@ fn move_to(
                 .filter(|_| view.container.is_some())
             {
                 let (index, context) = view.slot_context(i);
-                if !crate::menu::apply_menu_slot_rules(
+                if !crate::menu::apply_menu_slot_rules_with_policy(
                     rules.slot_rules(),
                     &menu.registry_id,
                     index,
                     &stack,
                     context,
                     (true, true, u32::MAX),
-                    rules.max_stack(&stack.item).max(1),
+                    rules.stack_max(&stack),
+                    rules.items().stack_policy(),
                 )
                 .0
                 {
@@ -1264,7 +1276,7 @@ pub fn click(
                     && let Ok(i) = usize::try_from(slot)
                     && let Some(stack) = view.get(i)
                 {
-                    let max = rules.max_stack(&stack.item).max(1);
+                    let max = rules.stack_max(&stack);
                     view.guest.carried = Some(ItemStack {
                         count: max,
                         ..stack
@@ -1346,7 +1358,7 @@ impl crate::menu::StackedSlotTarget for HostedSlotView<'_, '_> {
     }
 
     fn item_max_stack(&self, stack: &ItemStack) -> u32 {
-        self.rules.max_stack(&stack.item).max(1)
+        self.rules.stack_max(stack)
     }
 
     fn set_carried(&mut self, carried: Option<ItemStack>) {
@@ -1454,7 +1466,7 @@ fn pickup(view: &mut View, slot: i32, button: i32, rules: &dyn Rules) {
                 // A slot that takes nothing gives onto the same carried item,
                 // as far as the hand holds (`tryRemove`).
                 if s.same_item_same_components(&c) {
-                    let max = rules.max_stack(&c.item).max(1).saturating_sub(c.count);
+                    let max = rules.stack_max(&c).saturating_sub(c.count);
                     let mut slot = HostedSlotView {
                         view,
                         slot: i,
@@ -1690,7 +1702,7 @@ fn pickup_all(view: &mut View, slot: i32, button: i32, rules: &dyn Rules) {
     if view.get(i).is_some() && view.may_pickup(i, rules) {
         return;
     }
-    let max = rules.max_stack(&carried.item).max(1);
+    let max = rules.stack_max(&carried);
     // Button 0 walks the slots from the first, button 1 from the last.
     let order: Vec<usize> = if button == 0 {
         (0..view.len()).collect()
@@ -1786,7 +1798,7 @@ fn quick_craft(
                 return;
             }
             let mut remaining = i64::from(carried.count);
-            let item_max = rules.max_stack(&carried.item).max(1);
+            let item_max = rules.stack_max(&carried);
             let count = slots.len();
             for i in slots {
                 if !view.enabled(i)

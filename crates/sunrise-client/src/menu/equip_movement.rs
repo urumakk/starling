@@ -91,9 +91,9 @@ impl Menu {
                     let own = (
                         self.state.slots[dest].role != Role::ModResult,
                         true,
-                        CONTAINER_MAX,
+                        env.items.stack_policy().container_max(),
                     );
-                    !slot_context::apply_menu_slot_rules(
+                    !slot_context::apply_menu_slot_rules_with_policy(
                         env.slot_rules,
                         id,
                         self.state.slots[dest].index,
@@ -101,6 +101,7 @@ impl Menu {
                         self.slot_context(env, dest),
                         own,
                         Self::max_stack(env, stack),
+                        env.items.stack_policy(),
                     )
                     .0
                 } else {

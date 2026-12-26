@@ -9,12 +9,9 @@
 //! item keeps them. They hold no world state, so they work on any side.
 use super::Game;
 use sunrise_client::items::ItemStack;
-use sunrise_core::nbt::Tag;
 
 /// `ItemContainerContents`' limit on slots.
 const MAX_SLOTS: u32 = 256;
-/// `Container.getMaxStackSize`.
-const CONTAINER_MAX: u32 = 99;
 
 /// The slots of one item of `stack`, empty ones included; slots past `size`
 /// are dropped, as the item has no room for them.
@@ -183,21 +180,13 @@ impl Game<'_> {
         self.native_item_container(item, &mut slots);
         slots.filter(|s| *s >= 1).map(|s| s.min(MAX_SLOTS))
     }
-    /// `Container.getMaxStackSize(stack)`: the container's 99, or the stack's
+    /// `Container.getMaxStackSize(stack)`: the policy ceiling, or the stack's
     /// own limit (its `max_stack_size` component, else the item's) when less.
     fn item_container_limit(&self, stack: &ItemStack) -> u32 {
-        let own = match stack
-            .data()
-            .and_then(|d| d.other("minecraft:max_stack_size"))
-        {
-            Some(Tag::Int(n)) => (*n).clamp(1, 99) as u32,
-            _ => self
-                .res
-                .items()
-                .get(&stack.item)
-                .map_or(64, |i| i.max_stack),
-        };
-        own.min(CONTAINER_MAX)
+        let items = self.items();
+        items
+            .stack_policy()
+            .slot_limit(None, sunrise_client::items::item_max_stack(items, stack))
     }
     /// `Capabilities.Item.ITEM`, read: the slots of one item of `stack`,
     /// empty ones included, kept in its `minecraft:container`. None for an
@@ -212,7 +201,7 @@ impl Game<'_> {
     /// `ResourceHandler.insert`: as much of `item` as fits into one item of
     /// `stack`, topping up the slots that hold the same item and components
     /// first, then the first empty ones (`SimpleContainer.addItem`'s order),
-    /// no slot past its limit (99, or the item's own when less). A shulker
+    /// no slot past its limit (policy ceiling, or the item's own when less). A shulker
     /// box goes in only when its parts say it fits (`can_fit_inside_container_items`).
     /// The count that went in, and the single item it
     /// becomes (the item itself when none did). The stack given is not
@@ -289,6 +278,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use sunrise_core::nbt::JavaString;
+    use sunrise_core::nbt::Tag;
 
     fn bag(count: u32) -> ItemStack {
         ItemStack::new("mymod:bag", count)

@@ -1964,7 +1964,17 @@ fn explosion_from(e: &Tag) -> crate::firework::FireworkExplosion {
 fn template_tag(stack: &ItemStack, components: Option<Tag>) -> Tag {
     let mut entries = vec![("id", Tag::String((&*stack.item).into()))];
     if stack.count != 1 {
-        entries.push(("count", Tag::Int(stack.count as i32)));
+        entries.push((
+            "count",
+            Tag::Int(i32::try_from(stack.count).unwrap_or_else(|_| {
+                log::error!(
+                    "Out-of-representation template count {} for {}; infallible save saturates",
+                    stack.count,
+                    stack.item
+                );
+                i32::MAX
+            })),
+        ));
     }
     if let Some(components) = components {
         entries.push(("components", components));
@@ -1994,12 +2004,11 @@ fn template_from_with(tag: &Tag, effects: Option<&Arc<[Admitted]>>) -> Option<It
     if id == "minecraft:air" {
         return None;
     }
-    // `ItemStackTemplate.CODEC`: `count` is `ExtraCodecs.intRange(1, 99)`, so a
-    // template outside it does not decode.
-    let count = tag.get("count").and_then(int).unwrap_or(1);
-    if !(1..=99).contains(&count) {
-        return None;
-    }
+    // Use the same checked representation boundary as the persistent codec.
+    let count = match tag.get("count") {
+        None => 1,
+        Some(raw) => sunrise_world::component_value::source::checked_stack_int(raw).ok()?,
+    };
     let (damage, extra) = decode_components_inner(tag.get("components"), true, effects);
     Some(ItemStack {
         item: Arc::from(id.as_ref()),
@@ -4884,10 +4893,33 @@ mod written_book_tests {
         assert_eq!(written_book_tag(&unresolved).get("resolved"), None);
     }
 
-    /// `ItemStackTemplate.CODEC` reads `count` with `intRange(1, 99)`: outside it
-    /// the template is rejected, absent it is 1.
     #[test]
-    fn a_template_count_outside_one_to_ninety_nine_is_rejected() {
+    fn nested_container_and_bundle_keep_extended_count() {
+        for count in [100, 1024, 2048, i32::MAX] {
+            let child = Tag::compound([
+                ("id", Tag::String("minecraft:stone".into())),
+                ("count", Tag::Int(count)),
+            ]);
+            let contents = Tag::compound([
+                ("minecraft:bundle_contents", Tag::List(vec![child.clone()])),
+                (
+                    "minecraft:container",
+                    Tag::List(vec![Tag::compound([
+                        ("slot", Tag::Int(0)),
+                        ("item", child),
+                    ])]),
+                ),
+            ]);
+            let (_, data) = decode_components(Some(&contents));
+            let data = data.unwrap();
+            assert_eq!(data.bundle_contents[0].count, count as u32);
+            assert_eq!(data.container[0].1.count, count as u32);
+        }
+    }
+
+    /// Templates preserve the full positive signed representation.
+    #[test]
+    fn template_count_preserves_extended_stacks() {
         let template = |count: Option<i32>| {
             let mut fields = vec![("id", Tag::String("minecraft:stone".into()))];
             if let Some(count) = count {
@@ -4899,7 +4931,9 @@ mod written_book_tests {
         assert_eq!(template(Some(1)), Some(1));
         assert_eq!(template(Some(99)), Some(99));
         assert_eq!(template(Some(0)), None);
-        assert_eq!(template(Some(100)), None);
+        assert_eq!(template(Some(100)), Some(100));
+        assert_eq!(template(Some(1024)), Some(1024));
+        assert_eq!(template(Some(i32::MAX)), Some(i32::MAX as u32));
         assert_eq!(template(Some(-1)), None);
     }
 }

@@ -21,7 +21,9 @@ use sunrise_client::lan::{
     guest::Guest,
     menu::{NativeMenuEvent, Slots},
 };
-use sunrise_client::menu::{SlotContext, SlotRules, apply_menu_slot_rules, item_max_stack};
+use sunrise_client::menu::{
+    SlotContext, SlotRules, apply_menu_slot_rules_with_policy, item_max_stack,
+};
 
 /// The places backing one guest's open mod menu.
 #[derive(Clone)]
@@ -428,7 +430,7 @@ impl Game<'_> {
         else {
             return (true, true, u32::MAX);
         };
-        apply_menu_slot_rules(
+        apply_menu_slot_rules_with_policy(
             Some(self),
             &open.registry_id,
             native_menu_inventory_slot(size, slot as i32).unwrap_or(slot),
@@ -444,6 +446,7 @@ impl Game<'_> {
             ),
             (true, true, u32::MAX),
             item_max_stack(self.items(), &stack),
+            self.items().stack_policy(),
         )
     }
 

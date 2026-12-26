@@ -189,7 +189,17 @@ fn item(d: &mut Dispatcher, root: usize) {
             let with = d.literal(slots, "with");
             let it = d.argument(with, "item", ArgType::Item);
             d.executes(it, "item");
-            let count = d.argument(it, "count", ArgType::Integer { min: 1, max: 99 });
+            // ItemCommandsFixin: the count argument takes the representation
+            // range; execution still refuses above the stack maximum and
+            // the policy command budget.
+            let count = d.argument(
+                it,
+                "count",
+                ArgType::Integer {
+                    min: 1,
+                    max: i32::MAX,
+                },
+            );
             d.executes(count, "item");
             let from = d.literal(slots, "from");
             for src in ["entity", "block"] {

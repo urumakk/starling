@@ -1306,7 +1306,7 @@ impl Game<'_> {
         };
         let count = Self::int(ctx, "count").unwrap_or(1);
         let targets = self.entities(ctx, "targets", true)?;
-        let max_stack = self.items().get(&id).map_or(64, |i| i.max_stack) as i32;
+        let max_stack = i32::try_from(self.stack_max_size(&prototype)).unwrap_or(i32::MAX);
         // A native mod's item can stack far past vanilla's 99: saturate rather
         // than overflow on a size near i32::MAX.
         let limit = max_stack.saturating_mul(100);

@@ -745,7 +745,7 @@ impl Game<'_> {
                                 && cur.damage == left.damage
                                 && cur.extra == left.extra =>
                         {
-                            let max = self.items().get(&cur.item).map_or(64, |i| i.max_stack);
+                            let max = self.stack_max_size(&cur);
                             let take = left.count.min(max.saturating_sub(cur.count));
                             if take > 0 {
                                 cur.count += take;

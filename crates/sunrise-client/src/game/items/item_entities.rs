@@ -309,13 +309,14 @@ impl Game<'_> {
                     let max_stack = |stack: &ItemStack| self.stack_max_size(stack).max(1);
                     let record_leave = merging && !self.persist.live.is_empty();
                     // A merge may take this item or a neighbour out of the pass.
-                    sunrise_client::entities::merge_with_neighbours_recording(
+                    sunrise_client::entities::merge_with_neighbours_recording_policy(
                         &mut items,
                         &mut pass.removed,
                         &mut pass.cells,
                         i,
                         true,
                         &max_stack,
+                        self.items().stack_policy(),
                         &mut |emptied_id| {
                             pass.any_removed = true;
                             if record_leave {

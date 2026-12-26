@@ -52,7 +52,9 @@ pub use fluids::{
     fall_reset_hit, fluid_flow, scan_entity_fluids, swept_fluid_contact, update_entity_fluids,
     water_clip,
 };
-pub use item_merge::{ItemCells, merge_with_neighbours, merge_with_neighbours_recording};
+#[cfg(test)]
+use item_merge::merge_with_neighbours;
+pub use item_merge::{ItemCells, merge_with_neighbours_recording_policy};
 pub use obstacles::ObstacleGrid;
 
 #[cfg(test)]
@@ -3410,6 +3412,29 @@ mod merge_tests {
             items.iter().map(|item| item.join).collect::<Vec<_>>(),
             joins[1..]
         );
+    }
+
+    #[test]
+    fn bridge_merge_limits_override_without_losing_items() {
+        let mut items = [
+            item("minecraft:sand", 500, 0.5, 41),
+            item("minecraft:sand", 1000, 1.2, 7),
+        ];
+        let mut removed = [false; 2];
+        let mut cells = ItemCells::new(&items);
+        assert!(merge_with_neighbours_recording_policy(
+            &mut items,
+            &mut removed,
+            &mut cells,
+            0,
+            true,
+            &|_| 2048,
+            sunrise_world::item_defaults::StackPolicy::LEGACY,
+            &mut |_| {},
+        ));
+        assert_eq!(removed, [false, false]);
+        assert_eq!(items[0].stack.count, 476);
+        assert_eq!(items[1].stack.count, 1024);
     }
 
     #[test]

@@ -739,12 +739,7 @@ impl Game<'_> {
         let Some(stack) = self.touch_stack(p.slot) else {
             return;
         };
-        let max = self
-            .res
-            .items()
-            .get(&stack.item)
-            .map_or(64, |i| i.max_stack)
-            .max(1);
+        let max = sunrise_client::items::item_max_stack(self.items(), &stack);
         let count = if self.touch_display_slot(p.slot) {
             max
         } else if p.half {

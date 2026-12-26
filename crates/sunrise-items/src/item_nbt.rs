@@ -67,7 +67,19 @@ fn stack_fields(
 ) -> Vec<(&'static str, Tag)> {
     let mut entries = vec![
         ("id", string(&stack.item)),
-        ("count", Tag::Int(stack.count as i32)),
+        // Checked narrowing: a count above i32::MAX saturates instead of
+        // wrapping negative in the saved tag.
+        (
+            "count",
+            Tag::Int(i32::try_from(stack.count).unwrap_or_else(|_| {
+                log::error!(
+                    "Out-of-representation count {} for {}; infallible save saturates",
+                    stack.count,
+                    stack.item
+                );
+                i32::MAX
+            })),
+        ),
     ];
     if let Some(components) = components {
         entries.push(("components", components));
@@ -121,8 +133,11 @@ pub fn item_to_json_with(
             format!("unknown item {}", stack.item),
         ));
     }
-    if !(1..=99).contains(&stack.count) {
-        return Err(JsonError::field("count", "count outside 1..99"));
+    if !(1..=i32::MAX as u32).contains(&stack.count) {
+        return Err(JsonError::field(
+            "count",
+            "count outside representation range 1..=i32::MAX",
+        ));
     }
     let nbt = item_to_nbt(stack, items);
     let template = sunrise_world::component_value::source::item_stack_from_tag_with(
@@ -239,7 +254,12 @@ fn saved_item_id(tag: &Tag) -> Option<String> {
 /// effect remains in the saved patch but isn't installed in the live stack.
 ///
 /// Saved stacks may use the extended limits enabled by Stackable Bridge.
-/// Invalid counts still fall back to one. The id is read as an
+/// Representation accepts any count in `1..=i32::MAX`, whatever the current
+/// gameplay maximum is, so a stack saved under a larger configuration (or
+/// with the mod absent) loads with its total conserved instead of silently
+/// becoming one. A present count of zero or below is refused outright (no
+/// stack), never rewritten as one; an absent or non-numeric count keeps the
+/// historical default of one. The id is read as an
 /// `Identifier`: `stone` is `minecraft:stone` (a summoned display's or a
 /// command's NBT often leaves the namespace out), and an id that is no valid
 /// identifier makes no stack.
@@ -252,10 +272,11 @@ pub(crate) fn item_from_nbt_with_effects(
     effects: Option<&Arc<[sunrise_world::component_value::consume_effects::Admitted]>>,
 ) -> Option<crate::items::ItemStack> {
     let id = saved_item_id(tag)?;
-    let count = number(tag.get("count"))
-        .or_else(|| number(tag.get("Count")))
-        .filter(|count| (1..=1024).contains(count))
-        .unwrap_or(1) as u32;
+    let count = match number(tag.get("count")).or_else(|| number(tag.get("Count"))) {
+        None => 1,
+        Some(count) if (1..=i64::from(i32::MAX)).contains(&count) => count as u32,
+        Some(_) => return None,
+    };
     let mut persistent = None;
     let components = match tag.get("components") {
         Some(components)
@@ -374,12 +395,17 @@ mod tests {
 
     #[test]
     fn item_snbt_validates_component_codecs_registry_membership_and_narrowed_count() {
-        let narrowed = item_from_snbt(r#"{id:"minecraft:stone",count:4294967297L}"#).unwrap();
-        assert_eq!(narrowed.count, 1);
-        let narrowed_max = item_from_snbt(r#"{id:"minecraft:stone",count:4294967395L}"#).unwrap();
-        assert_eq!(narrowed_max.count, 99);
-        assert!(item_from_snbt(r#"{id:"minecraft:stone",count:4294967296L}"#).is_err());
-        assert!(item_from_snbt(r#"{id:"minecraft:stone",count:4294967396L}"#).is_err());
+        for count in [4294967297_i64, 4294967395, 4294967296, 4294967396] {
+            assert!(
+                item_from_snbt(&format!(r#"{{id:"minecraft:stone",count:{count}L}}"#)).is_err()
+            );
+        }
+        assert_eq!(
+            item_from_snbt(r#"{id:"minecraft:stone",count:2147483647L}"#)
+                .unwrap()
+                .count,
+            i32::MAX as u32
+        );
 
         let negative_damage =
             item_from_snbt(r#"{id:"minecraft:diamond_sword",components:{"minecraft:damage":-1}}"#)
@@ -421,10 +447,10 @@ mod tests {
     }
 
     #[test]
-    fn persistent_count_checks_the_java_int_not_the_long() {
+    fn persistent_count_refuses_out_of_range_before_narrowing() {
         let (tag, _) = sunrise_core::nbt::parse_snbt(r#"{id:"stone",count:4294967301L}"#).unwrap();
-        assert_eq!(item_from_persistent_nbt(&tag).unwrap().count, 5);
-        assert_eq!(item_from_nbt(&tag).unwrap().count, 5);
+        assert!(item_from_persistent_nbt(&tag).is_err());
+        assert!(item_from_nbt(&tag).is_none());
     }
 
     /// `ItemStackTemplate.CODEC`'s `components` is `DataComponentPatch.CODEC.optionalFieldOf`:
@@ -454,33 +480,43 @@ mod tests {
     fn saved_count_preserves_extended_stacks() {
         for item in ["minecraft:stone", "minecraft:diamond_sword"] {
             for (raw, expected) in [
-                (None, 1),
-                (Some(Tag::Int(-1)), 1),
-                (Some(Tag::Int(0)), 1),
-                (Some(Tag::Int(1)), 1),
-                (Some(Tag::Int(2)), 2),
-                (Some(Tag::Int(64)), 64),
-                (Some(Tag::Int(99)), 99),
-                (Some(Tag::Int(100)), 100),
-                (Some(Tag::Int(255)), 255),
-                (Some(Tag::Int(256)), 256),
-                (Some(Tag::Int(1024)), 1024),
-                (Some(Tag::Int(1025)), 1),
-                (Some(Tag::Int(i32::MAX)), 1),
-                (Some(Tag::Byte(1)), 1),
-                (Some(Tag::Float(1.5_f32.to_bits())), 1),
-                (Some(string("1")), 1),
+                (None, Some(1)),
+                (Some(Tag::Int(-1)), None),
+                (Some(Tag::Int(0)), None),
+                (Some(Tag::Int(1)), Some(1)),
+                (Some(Tag::Int(2)), Some(2)),
+                (Some(Tag::Int(64)), Some(64)),
+                (Some(Tag::Int(99)), Some(99)),
+                (Some(Tag::Int(100)), Some(100)),
+                (Some(Tag::Int(255)), Some(255)),
+                (Some(Tag::Int(256)), Some(256)),
+                (Some(Tag::Int(1024)), Some(1024)),
+                (Some(Tag::Int(1025)), Some(1025)),
+                (Some(Tag::Int(100_000)), Some(100_000)),
+                (Some(Tag::Int(i32::MAX)), Some(i32::MAX as u32)),
+                (Some(Tag::Byte(1)), Some(1)),
+                (Some(Tag::Float(1.5_f32.to_bits())), Some(1)),
+                (Some(string("1")), Some(1)),
             ] {
                 let mut tag = Tag::compound([("id", string(item))]);
                 if let (Tag::Compound(map), Some(raw)) = (&mut tag, &raw) {
                     map.insert("count".into(), raw.clone());
                 }
-                let stack = item_from_nbt(&tag).unwrap();
-                assert_eq!(stack.count, expected, "{item}: {raw:?}");
+                // Representation, not gameplay: a count above today's
+                // maximum loads conserved; zero/negative refuse the stack
+                // instead of silently becoming one.
+                let stack = item_from_nbt(&tag);
                 assert_eq!(
-                    number(item_to_nbt(&stack, &Default::default()).get("count")),
-                    Some(i64::from(expected))
+                    stack.as_ref().map(|stack| stack.count),
+                    expected,
+                    "{item}: {raw:?}"
                 );
+                if let (Some(stack), Some(expected)) = (stack, expected) {
+                    assert_eq!(
+                        number(item_to_nbt(&stack, &Default::default()).get("count")),
+                        Some(i64::from(expected))
+                    );
+                }
             }
         }
     }
@@ -949,8 +985,15 @@ mod item_json_tests {
             item_from_json(r#"{"id":"minecraft:diamond_sword","components":{"minecraft:damage":-1}}"#),
             Err(JsonError::Field { field, .. }) if field == "minecraft:damage"
         ));
+        // Count 100 is inside the representation range; negative refuses.
+        assert_eq!(
+            item_from_json(r#"{"id":"minecraft:stone","count":100}"#)
+                .unwrap()
+                .map(|stack| stack.count),
+            Some(100)
+        );
         assert!(matches!(
-            item_from_json(r#"{"id":"minecraft:stone","count":100}"#),
+            item_from_json(r#"{"id":"minecraft:stone","count":-1}"#),
             Err(JsonError::Field { field, .. }) if field == "count"
         ));
         assert!(matches!(

@@ -837,10 +837,22 @@ impl Source<'_> {
     }
 }
 
+/// Counts/maxima must fit before conversion. Do not let Java int narrowing
+/// turn an out-of-range Long into an unrelated positive count.
+pub fn checked_stack_int(tag: &Tag) -> Result<i32> {
+    let value = number(tag)?;
+    if !value.is_finite() || value.fract() != 0.0 || value < 1.0 || value > f64::from(i32::MAX) {
+        return Err("stack integer outside 1..=i32::MAX".into());
+    }
+    Ok(value as i32)
+}
+
 #[doc(hidden)]
 pub fn validate_template_count(count: i32) -> Result<()> {
-    if !(1..=99).contains(&count) {
-        return Err("template count outside 1..99".into());
+    // Representation range, not gameplay maximum: any count a stack can
+    // persist is admitted here; the effective maximum is governed elsewhere.
+    if count < 1 {
+        return Err("template count outside representation range 1..=i32::MAX".into());
     }
     Ok(())
 }
@@ -901,13 +913,11 @@ fn compound_template_tag(t: &Tag, source: Source<'_>) -> Result<Template> {
     {
         return Err(format!("unknown item {item}"));
     }
-    let count = t
-        .get("count")
-        .map(int)
-        .transpose()?
-        .unwrap_or(Value::Int(1));
-    let Value::Int(count) = count else {
-        unreachable!()
+    let count = match t.get("count") {
+        None => 1,
+        // Upgraded native templates are a separate signed intermediate.
+        Some(tag) if source.upgraded => integer(tag)?,
+        Some(tag) => checked_stack_int(tag)?,
     };
     if source.upgraded {
         if count == 0 {
@@ -1987,7 +1997,12 @@ fn validate_codec_limits(name: &str, t: Input<'_>) -> Result<()> {
         "black",
     ];
     match name {
-        "max_stack_size" => integer(t, 1, 99)?,
+        "max_stack_size" => match t {
+            Input::Tag(tag) => {
+                checked_stack_int(tag)?;
+            }
+            other => integer(other, 1, i32::MAX)?,
+        },
         "max_damage" => integer(t, 1, i32::MAX)?,
         "damage" | "repair_cost" => integer(t, 0, i32::MAX)?,
         "ominous_bottle_amplifier" => integer(t, 0, 4)?,
@@ -2331,7 +2346,7 @@ mod tests {
                 continue;
             }
             let native = native.unwrap();
-            if (1..=99).contains(&count) {
+            if count > 0 {
                 assert_eq!(source.unwrap(), native);
             } else {
                 assert!(source.is_err());
@@ -2495,7 +2510,7 @@ mod tests {
             r#"click_event:{action:"show_dialog",dialog:7}"#,
             r#"hover_event:{action:"show_text",contents:"legacy"}"#,
             r#"hover_event:{action:"show_entity",id:"pig",uuid:[I;1,2]}"#,
-            r#"hover_event:{action:"show_item",id:"stone",count:100}"#,
+            r#"hover_event:{action:"show_item",id:"stone",count:-1}"#,
             r#"hover_event:{action:"show_item",id:"stone",components:{damage:-1}}"#,
         ] {
             let tag = parse(&format!(r#"{{text:"hi",{style}}}"#));

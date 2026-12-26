@@ -26,7 +26,7 @@ impl Game<'_> {
     /// button. Its release clicks nothing more.
     pub(super) fn creative_empty_cell_click(&mut self, right: bool) {
         let catalog = world_items!(self);
-        let max = |s: &ItemStack| catalog.get(&s.item).map_or(64, |i| i.max_stack);
+        let max = |s: &ItemStack| sunrise_client::items::item_max_stack(catalog, s);
         sunrise_client::creative::click_display(
             &mut self.carried,
             None,

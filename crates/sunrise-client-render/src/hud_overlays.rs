@@ -809,6 +809,32 @@ pub fn damage_bar(damage: i32, max_damage: i32) -> Option<(i32, u32)> {
     sunrise_items::properties::damage_bar(damage, max_damage).map(|bar| (bar.width, bar.color))
 }
 
+/// Count label under the stack policy: `(text, scale)`. With truncation
+/// on, counts abbreviate by integer division (1024 -> `1K`, 1500 -> `1K`,
+/// 1_000_000 -> `1M`); off, the full decimal shows. Scale is 1 up to two
+/// characters and `2.5 / len` beyond, so large counts shrink to fit the
+/// slot (DrawContextFixin). Pure: no policy or font lookup per slot.
+pub fn item_count_label<'a>(count: u32, truncate: bool, buf: &'a mut [u8; 13]) -> (&'a str, f32) {
+    let (value, suffix) = if truncate && count >= 1_000_000_000 {
+        (count / 1_000_000_000, "B")
+    } else if truncate && count >= 1_000_000 {
+        (count / 1_000_000, "M")
+    } else if truncate && count >= 1_000 {
+        (count / 1_000, "K")
+    } else {
+        (count, "")
+    };
+    let digits = item_count_text(value, false, buf).len();
+    let len = digits + suffix.len();
+    if !suffix.is_empty() {
+        buf.copy_within(13 - digits..13, 13 - len);
+        buf[13 - suffix.len()..13].copy_from_slice(suffix.as_bytes());
+    }
+    let text = std::str::from_utf8(&buf[13 - len..]).unwrap();
+    let scale = if len <= 2 { 1.0 } else { 2.5 / len as f32 };
+    (text, scale)
+}
+
 /// Format a stack size, optionally with the yellow quick-craft prefix, in caller-owned storage.
 /// The buffer holds ten decimal digits and the UTF-8 `§e` prefix.
 pub fn item_count_text(mut count: u32, capped: bool, buf: &mut [u8; 13]) -> &str {
@@ -830,7 +856,7 @@ pub fn item_count_text(mut count: u32, capped: bool, buf: &mut [u8; 13]) -> &str
 
 enum ItemDecoration<'a> {
     Rect([i32; 4], u32),
-    Count(&'a str, i32, i32),
+    Count(&'a str, i32, i32, f32),
 }
 
 impl ItemDecorations<'_> {
@@ -859,15 +885,20 @@ impl ItemDecorations<'_> {
         }
         if self.count != 1 || self.count_text.is_some() {
             let mut buf = [0; 13];
-            let amount = match self.count_text {
-                Some(text) => text,
-                None => item_count_text(self.count, false, &mut buf),
+            // Legacy policy: truncation off, so the text is the full
+            // decimal as before; only the scale shrinks past two chars.
+            // The scale rides the decoration; paint paths that cannot
+            // scale text yet ignore it (see fatia 4 report).
+            let (amount, scale) = match self.count_text {
+                Some(text) => (text, 1.0),
+                None => item_count_label(self.count, false, &mut buf),
             };
-            let width = font.width(amount) as i32;
+            let width = font.width(amount) as i32; // Both current paint paths draw at scale 1.
             draw(ItemDecoration::Count(
                 amount,
                 x.wrapping_add(17).wrapping_sub(width),
                 y.wrapping_add(9),
+                scale,
             ));
         }
     }
@@ -885,7 +916,7 @@ pub fn paint_item_decorations(
         ItemDecoration::Rect(rect, color) => {
             crate::hud_layout::paint_fill_endpoints(batch, atlas, rect, color);
         }
-        ItemDecoration::Count(amount, x, y) => {
+        ItemDecoration::Count(amount, x, y, _scale) => {
             batch.text(atlas, amount, x as f32, y as f32, u32::MAX, true);
         }
     });
@@ -902,7 +933,7 @@ pub fn item_decorations(x: i32, y: i32, d: &ItemDecorations<'_>, font: &Font) ->
     let mut out = vec![GuiDraw::Push(Vec::new())];
     d.visit(x, y, font, |draw| match draw {
         ItemDecoration::Rect([x0, y0, x1, y1], color) => out.push(fill(x0, y0, x1, y1, color)),
-        ItemDecoration::Count(amount, x, y) => text(
+        ItemDecoration::Count(amount, x, y, _scale) => text(
             &mut out,
             Text::literal(amount),
             x,

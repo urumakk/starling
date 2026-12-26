@@ -463,25 +463,24 @@ impl Containers<'_> {
     }
     /// `ItemInstance.getMaxStackSize`, using the effective component after patching.
     pub(super) fn max_stack(&self, stack: &ItemStack) -> u32 {
-        let info = self.items.get(&stack.item);
-        match stack.effective_max_stack_size(info) {
-            Some(max) => max.clamp(1, 99) as u32,
-            // Only unchecked legacy stacks can have a malformed component here.
-            None => info.map_or(64, |i| i.max_stack).max(1),
-        }
+        sunrise_client::items::item_max_stack(self.items, stack)
     }
     /// `Container.getMaxStackSize(stack)` of a container: the container's own
     /// limit, at most the item's. `ComposterBlock.InputContainer` (levels 0 to
     /// 6) and `OutputContainer` (level 8, `READY`), `JukeboxBlockEntity` and
     /// `ChiseledBookShelfBlockEntity` override `getMaxStackSize` to 1; every
-    /// other container keeps the `Container` default of 99. A composter's
+    /// other container is governed by the stack policy (effective max). A composter's
     /// level 7 is `EmptyContainer` (99), which takes nothing through a face.
     fn max_stack_in(&self, view: &View, stack: &ItemStack) -> u32 {
-        let container = match view.kind {
-            Kind::Composter(0..=6) | Kind::Composter(8) | Kind::Jukebox | Kind::Bookshelf => 1,
-            _ => 99,
+        let special = match view.kind {
+            Kind::Composter(0..=6) | Kind::Composter(8) | Kind::Jukebox | Kind::Bookshelf => {
+                Some(1)
+            }
+            _ => None,
         };
-        container.min(self.max_stack(stack))
+        self.items
+            .stack_policy()
+            .slot_limit(special, self.max_stack(stack))
     }
     /// `HopperBlockEntity.getBlockContainer` (double chests combined, right half
     /// first). `blocked_chests`: `ChestBlock.getContainer(.., false)` returns

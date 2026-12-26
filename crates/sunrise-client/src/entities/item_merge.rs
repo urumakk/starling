@@ -82,7 +82,8 @@ impl ItemCells {
 /// stack or gives it its own, the smaller into the larger
 /// (`ItemEntity.tryToMerge`), until this item is used up. An emptied item is
 /// marked in `removed`. Whether any two stacks merged.
-pub fn merge_with_neighbours<I>(
+#[cfg(test)]
+pub(super) fn merge_with_neighbours<I>(
     items: &mut I,
     removed: &mut [bool],
     cells: &mut ItemCells,
@@ -106,13 +107,39 @@ where
 
 /// [`merge_with_neighbours`], also invoking `on_removed` with each emptied
 /// item's id so callers can record departures without scanning `removed`.
-pub fn merge_with_neighbours_recording<I>(
+#[cfg(test)]
+fn merge_with_neighbours_recording<I>(
     items: &mut I,
     removed: &mut [bool],
     cells: &mut ItemCells,
     i: usize,
     age_is_ticked: bool,
     max_stack: &dyn Fn(&ItemStack) -> u32,
+    on_removed: &mut dyn FnMut(u32),
+) -> bool
+where
+    I: AsRef<[ItemEntity]> + std::ops::IndexMut<usize, Output = ItemEntity> + ?Sized,
+{
+    merge_with_neighbours_recording_policy(
+        items,
+        removed,
+        cells,
+        i,
+        age_is_ticked,
+        max_stack,
+        sunrise_world::item_defaults::StackPolicy::VANILLA,
+        on_removed,
+    )
+}
+
+pub fn merge_with_neighbours_recording_policy<I>(
+    items: &mut I,
+    removed: &mut [bool],
+    cells: &mut ItemCells,
+    i: usize,
+    age_is_ticked: bool,
+    max_stack: &dyn Fn(&ItemStack) -> u32,
+    policy: sunrise_world::item_defaults::StackPolicy,
     on_removed: &mut dyn FnMut(u32),
 ) -> bool
 where
@@ -144,7 +171,7 @@ where
         // ItemEntity.areMergable: both fit one stack of the same item and components.
         let (this, other) = (&items[i].stack, &items[j].stack);
         if items[i].target != items[j].target
-            || this.count + other.count > max_stack(other)
+            || u64::from(this.count) + u64::from(other.count) > u64::from(max_stack(other))
             || !this.same_item_same_components(other)
         {
             continue;
@@ -154,13 +181,18 @@ where
         } else {
             (j, i)
         };
-        merged = true;
-        // ItemEntity.merge(toStack, fromStack, 64).
-        // A component limit above 64 permits an overstacked target. Vanilla's
-        // signed room then moves the excess back into the source stack.
-        let room =
-            i64::from(max_stack(&items[to].stack).min(64)) - i64::from(items[to].stack.count);
+        // ItemEntity.merge(toStack, fromStack, 64), with the constant
+        // replaced by the policy merge limit: min(effective max, maxStack).
+        // A target above the limit permits an overstacked target. Vanilla's
+        // signed room then moves the excess back into the source stack, so
+        // the total is conserved and neither count goes negative.
+        let limit = policy.merge_limit(max_stack(&items[to].stack));
+        let room = i64::from(limit) - i64::from(items[to].stack.count);
         let moved = room.min(i64::from(items[from].stack.count));
+        if moved == 0 && policy != sunrise_world::item_defaults::StackPolicy::VANILLA {
+            continue;
+        }
+        merged = true;
         items[to].stack.count = (i64::from(items[to].stack.count) + moved) as u32;
         items[from].stack.count = (i64::from(items[from].stack.count) - moved) as u32;
         let (delay, from_age, to_age) = (

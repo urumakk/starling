@@ -315,13 +315,138 @@ pub fn shared(root: &Path) -> io::Result<Arc<ItemDefaults>> {
 /// larger one would turn negative (and lose its item) on the way out.
 pub const MAX_STACK_SIZE: i64 = i32::MAX as i64;
 
-// Preserve singletons and unusual custom limits. Only change vanilla stack tiers.
-fn bridge_stack_limit(size: i64) -> Option<i64> {
-    match size {
-        64 => Some(1024),
-        16 => Some(256),
-        _ => None,
+/// Immutable, versioned stack policy for one world/session (fatia 3).
+/// Single source in this slice: the legacy Stackable bridge adapter.
+/// The Java-config source replaces `LEGACY` only after Fabric Host phase 2;
+/// the two never apply at once. Values match today's adapter exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StackPolicy {
+    version: u32,
+    /// Bridge tier for a vanilla 64 stack.
+    tier_64: i64,
+    /// Bridge tier for a vanilla 16 stack.
+    tier_16: i64,
+    /// Default container ceiling in compatible mode. The real slot limit is
+    /// `min(special slot limit, effective max)`, so this only stops being
+    /// the binding constraint: vanilla effective maxima stay <= 99 by codec.
+    container_max: u32,
+    /// Largest representable count/maximum (save, wire, component).
+    representation_max: i64,
+    /// Configured stack maximum (`maxStack`): merge ceiling and the
+    /// effective maximum the bundle penalty keys on.
+    max_stack: i64,
+    /// Bundle weight penalty numerator when the effective maximum equals
+    /// `max_stack` (legacy 8/1024, so 128 such items fill a bundle).
+    bundle_penalty: i64,
+    /// Abbreviate large count labels (K/M/B). Legacy default: off.
+    truncate_label: bool,
+    /// Operational budget for one `/item` count: representation is wider,
+    /// but a command may not materialise an absurd stack in one slot.
+    command_budget: u32,
+}
+
+impl Default for StackPolicy {
+    fn default() -> Self {
+        Self::VANILLA
     }
+}
+
+impl StackPolicy {
+    pub fn from_legacy_marker(enabled: bool) -> Self {
+        if enabled { Self::LEGACY } else { Self::VANILLA }
+    }
+
+    pub fn container_max(&self) -> u32 {
+        self.container_max
+    }
+    pub fn command_budget(&self) -> u32 {
+        self.command_budget
+    }
+    pub const LEGACY: Self = Self {
+        version: 1,
+        tier_64: 1024,
+        tier_16: 256,
+        container_max: i32::MAX as u32,
+        representation_max: MAX_STACK_SIZE,
+        max_stack: 1024,
+        bundle_penalty: 8,
+        truncate_label: false,
+        command_budget: 1_000_000,
+    };
+
+    /// Vanilla behaviour, kept for sessions without the bridge.
+    pub const VANILLA: Self = Self {
+        version: 1,
+        tier_64: 64,
+        tier_16: 16,
+        container_max: 99,
+        representation_max: MAX_STACK_SIZE,
+        max_stack: 64,
+        bundle_penalty: 1,
+        truncate_label: false,
+        command_budget: 1_000_000,
+    };
+
+    /// Preserve singletons and unusual custom limits. Only change vanilla tiers.
+    pub fn bridge_limit(&self, size: i64) -> Option<i64> {
+        match size {
+            64 => Some(self.tier_64),
+            16 => Some(self.tier_16),
+            _ => None,
+        }
+    }
+
+    /// Real slot limit: a special slot (composter, jukebox, bookshelf: 1)
+    /// always wins; otherwise the effective max governs, never truncated
+    /// to the container default or to the bridge tier.
+    pub fn slot_limit(&self, special: Option<u32>, effective_max: u32) -> u32 {
+        special
+            .unwrap_or(self.container_max)
+            .min(effective_max.max(1))
+    }
+
+    /// Whether a declared maximum may be admitted at a write boundary.
+    pub fn admits_maximum(&self, maximum: i64) -> bool {
+        (1..=self.representation_max.min(i64::from(self.container_max))).contains(&maximum)
+    }
+
+    /// Ground-merge ceiling: the effective maximum, capped by the
+    /// configured `maxStack`. An override above the config (2048) merges
+    /// only up to the config value; vanilla maxima merge as before.
+    pub fn merge_limit(&self, effective_max: u32) -> u32 {
+        effective_max.min(self.max_stack.max(1) as u32)
+    }
+
+    /// Bundle unit weight as `(numerator, denominator)`: the penalty
+    /// fraction only when the effective maximum is the configured one,
+    /// otherwise vanilla `1 / effective_max`.
+    pub fn bundle_weight_parts(&self, effective_max: i32) -> (i32, i32) {
+        if i64::from(effective_max) == self.max_stack {
+            (self.bundle_penalty.max(1) as i32, effective_max)
+        } else {
+            (1, effective_max)
+        }
+    }
+}
+
+#[test]
+fn stack_policy_modes_preserve_vanilla_and_extended_limits() {
+    let vanilla = StackPolicy::from_legacy_marker(false);
+    let extended = StackPolicy::from_legacy_marker(true);
+    assert_eq!(vanilla, StackPolicy::default());
+    assert_eq!(vanilla.merge_limit(99), 64);
+    assert_eq!(extended.merge_limit(2048), 1024);
+    assert_eq!(vanilla.slot_limit(None, 2048), 99);
+    assert_eq!(extended.slot_limit(None, 2048), 2048);
+    assert_eq!(extended.slot_limit(Some(1), 2048), 1);
+    assert_eq!(vanilla.bundle_weight_parts(1024), (1, 1024));
+    assert_eq!(extended.bundle_weight_parts(1024), (8, 1024));
+    assert!(!vanilla.admits_maximum(2048));
+    assert!(extended.admits_maximum(2048));
+}
+
+fn bridge_stack_limit(size: i64) -> Option<i64> {
+    StackPolicy::LEGACY.bridge_limit(size)
 }
 
 #[test]
@@ -436,6 +561,10 @@ impl ItemDefaults {
         })
     }
 
+    pub fn stack_policy(&self) -> StackPolicy {
+        StackPolicy::from_legacy_marker(self.entries.contains_key("stackable_bridge:stack_rule"))
+    }
+
     pub fn entries(&self) -> &BTreeMap<String, Value> {
         &self.entries
     }
@@ -452,8 +581,14 @@ impl ItemDefaults {
             let Value::Object(components) = components else {
                 continue;
             };
-            if bridge && item.starts_with("minecraft:") && !components.contains_key("minecraft:max_damage") {
-                let size = components.get(STACK_SIZE).and_then(Value::as_i64).unwrap_or(64);
+            if bridge
+                && item.starts_with("minecraft:")
+                && !components.contains_key("minecraft:max_damage")
+            {
+                let size = components
+                    .get(STACK_SIZE)
+                    .and_then(Value::as_i64)
+                    .unwrap_or(64);
                 if let Some(limit) = bridge_stack_limit(size) {
                     components.insert(STACK_SIZE.into(), limit.into());
                 }

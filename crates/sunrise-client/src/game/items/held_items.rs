@@ -115,11 +115,7 @@ impl Game<'_> {
     /// Consumes the fitted count, leaving the offered item and components in `stack`.
     /// Returns true if some of the count remains.
     pub(super) fn insert_stack_into_inventory(&mut self, stack: &mut ItemStack) -> bool {
-        let max = self
-            .res
-            .items()
-            .get(&stack.item)
-            .map_or(64, |i| i.max_stack);
+        let max = sunrise_client::items::item_max_stack(self.items(), stack);
         self.insert_stack_up_to(stack, max)
     }
 

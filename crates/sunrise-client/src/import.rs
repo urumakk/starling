@@ -178,9 +178,14 @@ fn fabric_identity(meta: &serde_json::Value) -> io::Result<(&str, &str)> {
     let version = meta["version"].as_str().unwrap_or_default();
     let valid_id = (2..=64).contains(&id.len())
         && id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b));
-    let valid_version = !version.is_empty() && version.len() <= 128
-        && version.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.+~-".contains(&b));
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b));
+    let valid_version = !version.is_empty()
+        && version.len() <= 128
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.+~-".contains(&b));
     if meta["schemaVersion"].as_u64() != Some(1) || !valid_id || !valid_version {
         return Err(io::Error::other("Unsupported Fabric metadata"));
     }
@@ -193,7 +198,9 @@ fn fabric_code_summary(meta: &serde_json::Value, names: &[String]) -> String {
     let nested = names.iter().filter(|n| n.ends_with(".jar")).count();
     let entrypoints = meta["entrypoints"].as_object().map_or(0, |m| m.len());
     let mixins = meta["mixins"].as_array().map_or(0, |a| a.len());
-    format!("{classes} classes, {entrypoints} entrypoint groups, {mixins} mixin configs, {nested} nested jars")
+    format!(
+        "{classes} classes, {entrypoints} entrypoint groups, {mixins} mixin configs, {nested} nested jars"
+    )
 }
 
 /// Recognize a deliberately small, all-or-nothing subset of Fabric entrypoints.
@@ -205,55 +212,95 @@ fn translate_fabric_items<R: io::Read + io::Seek>(
 ) -> Result<Vec<fabric_item_bridge::Item>, &'static str> {
     use std::io::Read;
     if matches!(id, "minecraft" | "c" | "sunrise")
-        || meta.get("environment").is_some_and(|x| x.as_str() != Some("*"))
+        || meta
+            .get("environment")
+            .is_some_and(|x| x.as_str() != Some("*"))
         || ["mixins", "accessWidener", "jars", "languageAdapters"]
-            .iter().any(|k| meta.get(*k).is_some())
-        || meta.get("depends").is_some_and(|x| x.as_object().is_none_or(|m|
-            m.keys().any(|k| !matches!(k.as_str(), "fabricloader" | "minecraft" | "java"))))
-        || names.iter().any(|n| n.ends_with(".jar") || n.starts_with("META-INF/services/")
-            || n.starts_with(&format!("data/{id}/sunrise/")))
+            .iter()
+            .any(|k| meta.get(*k).is_some())
+        || meta.get("depends").is_some_and(|x| {
+            x.as_object().is_none_or(|m| {
+                m.keys()
+                    .any(|k| !matches!(k.as_str(), "fabricloader" | "minecraft" | "java"))
+            })
+        })
+        || names.iter().any(|n| {
+            n.ends_with(".jar")
+                || n.starts_with("META-INF/services/")
+                || n.starts_with(&format!("data/{id}/sunrise/"))
+        })
     {
         return Err("unsupported Fabric integration or dependency");
     }
     let groups = meta["entrypoints"].as_object().ok_or("no entrypoint")?;
-    let main = groups.get("main").and_then(|v| v.as_array()).ok_or("no main entrypoint")?;
-    if groups.len() != 1 || main.len() != 1 { return Err("multiple entrypoints"); }
+    let main = groups
+        .get("main")
+        .and_then(|v| v.as_array())
+        .ok_or("no main entrypoint")?;
+    if groups.len() != 1 || main.len() != 1 {
+        return Err("multiple entrypoints");
+    }
     let class = main[0].as_str().ok_or("nonstandard entrypoint")?;
-    if class.len() > 256 || class.split('.').any(|segment|
-        segment.is_empty() || !segment.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$'))
+    if class.len() > 256
+        || class.split('.').any(|segment| {
+            segment.is_empty()
+                || !segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+        })
     {
         return Err("invalid entrypoint name");
     }
     let class = class.replace('.', "/");
     let class_file = format!("{class}.class");
-    let class_entries=names.iter().filter(|n|n.ends_with(".class")).collect::<Vec<_>>();
-    if class_entries.is_empty() || class_entries.len()>fabric_item_bridge::ARCHIVE_CLASS_LIMIT
+    let class_entries = names
+        .iter()
+        .filter(|n| n.ends_with(".class"))
+        .collect::<Vec<_>>();
+    if class_entries.is_empty()
+        || class_entries.len() > fabric_item_bridge::ARCHIVE_CLASS_LIMIT
         || !names.contains(&class_file)
     {
         return Err("missing entrypoint or too many classes");
     }
-    let mut total=0usize;
-    let mut classes=Vec::with_capacity(class_entries.len());
+    let mut total = 0usize;
+    let mut classes = Vec::with_capacity(class_entries.len());
     for entry in class_entries {
-        let name=entry.strip_suffix(".class").ok_or("invalid class path")?;
-        let remaining=fabric_item_bridge::ARCHIVE_CODE_LIMIT.checked_sub(total).ok_or("archive code limit")?;
-        let limit=remaining.min(fabric_item_bridge::CLASS_LIMIT);
-        let mut bytes=Vec::new();
-        archive.by_name(entry).map_err(|_| "missing class")?
-            .take((limit+1) as u64).read_to_end(&mut bytes).map_err(|_| "cannot read class")?;
-        if bytes.len()>limit{return Err("archive or class code limit")}
-        total+=bytes.len();
-        classes.push((name,bytes));
+        let name = entry.strip_suffix(".class").ok_or("invalid class path")?;
+        let remaining = fabric_item_bridge::ARCHIVE_CODE_LIMIT
+            .checked_sub(total)
+            .ok_or("archive code limit")?;
+        let limit = remaining.min(fabric_item_bridge::CLASS_LIMIT);
+        let mut bytes = Vec::new();
+        archive
+            .by_name(entry)
+            .map_err(|_| "missing class")?
+            .take((limit + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "cannot read class")?;
+        if bytes.len() > limit {
+            return Err("archive or class code limit");
+        }
+        total += bytes.len();
+        classes.push((name, bytes));
     }
-    let inputs=classes.iter().map(|(name,bytes)|(*name,bytes.as_slice())).collect::<Vec<_>>();
+    let inputs = classes
+        .iter()
+        .map(|(name, bytes)| (*name, bytes.as_slice()))
+        .collect::<Vec<_>>();
     let items = fabric_item_bridge::translate_classes(&inputs, &class, id)?;
     for item in &items {
         let path = format!("assets/{id}/items/{}.json", item.path);
         let mut model = Vec::new();
-        archive.by_name(&path).map_err(|_| "missing item model")?
-            .take(1_048_577).read_to_end(&mut model).map_err(|_| "cannot read model")?;
-        if model.len() > 1_048_576 || !serde_json::from_slice::<serde_json::Value>(&model)
-            .is_ok_and(|v| v["model"].is_object())
+        archive
+            .by_name(&path)
+            .map_err(|_| "missing item model")?
+            .take(1_048_577)
+            .read_to_end(&mut model)
+            .map_err(|_| "cannot read model")?;
+        if model.len() > 1_048_576
+            || !serde_json::from_slice::<serde_json::Value>(&model)
+                .is_ok_and(|v| v["model"].is_object())
         {
             return Err("invalid item model");
         }
@@ -274,15 +321,18 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
     }
     let mut archive = zip::ZipArchive::new(file).map_err(io::Error::other)?;
     let mut raw = Vec::new();
-    archive.by_name("fabric.mod.json")
+    archive
+        .by_name("fabric.mod.json")
         .map_err(|_| io::Error::other("Expected Fabric JAR with fabric.mod.json"))?
-        .take(1_048_577).read_to_end(&mut raw)?;
+        .take(1_048_577)
+        .read_to_end(&mut raw)?;
     if raw.len() > 1_048_576 {
         return Err(io::Error::other("Fabric manifest too large"));
     }
     let meta: serde_json::Value = serde_json::from_slice(&raw).map_err(io::Error::other)?;
     let (id, version) = fabric_identity(&meta)?;
-    let names = archive.file_names()
+    let names = archive
+        .file_names()
         .filter_map(|n| n.ok().map(|n| n.into_owned()))
         .collect::<Vec<_>>();
     let code_summary = fabric_code_summary(&meta, &names);
@@ -292,16 +342,24 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
     for index in 0..archive.len() {
         let entry = archive.by_index(index).map_err(io::Error::other)?;
         total = total.saturating_add(entry.size());
-        if total > LIMIT || entry.enclosed_name().is_none() || entry.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000) {
+        if total > LIMIT
+            || entry.enclosed_name().is_none()
+            || entry.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000)
+        {
             return Err(io::Error::other("Unsafe or oversized JAR"));
         }
-        let name = entry.name().map_err(|_| io::Error::other("Invalid JAR filename"))?;
+        let name = entry
+            .name()
+            .map_err(|_| io::Error::other("Invalid JAR filename"))?;
         if !seen.insert(name.to_string()) {
             return Err(io::Error::other("Duplicate JAR entry"));
         }
         if !entry.is_dir() && (name.starts_with("assets/") || name.starts_with("data/")) {
-            if name.split('/').count() < 3 || name.contains(['\\', ':'])
-                || name.split('/').any(|s| s.is_empty() || s.ends_with(['.', ' ']))
+            if name.split('/').count() < 3
+                || name.contains(['\\', ':'])
+                || name
+                    .split('/')
+                    .any(|s| s.is_empty() || s.ends_with(['.', ' ']))
             {
                 return Err(io::Error::other("Invalid JAR resource path"));
             }
@@ -312,22 +370,35 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
     drop(archive);
     // The adapter is deliberately bound to the tested Fabric release, not its display name.
     let fingerprint = hash(path)?;
-    let stackable = id == "stackable" && version == "2.1.1"
-        && fingerprint == "dae44e5c41e8f50342da068a8ff913761012ad0bbfaf9994a8c9dcd15f6feebeef9ae10a6d8274f94eb32e56777656d546fc3d5d9d2e86d4f9fe433ca114f1e0";
+    let stackable = id == "stackable"
+        && version == "2.1.1"
+        && fingerprint
+            == "dae44e5c41e8f50342da068a8ff913761012ad0bbfaf9994a8c9dcd15f6feebeef9ae10a6d8274f94eb32e56777656d546fc3d5d9d2e86d4f9fe433ca114f1e0";
     if resources == 0 && !stackable && translation.is_err() {
-        return Err(io::Error::other(format!("{id}: no assets/data; {code_summary}. Java and Mixins need a port.")));
+        return Err(io::Error::other(format!(
+            "{id}: no assets/data; {code_summary}. Java and Mixins need a port."
+        )));
     }
 
     let store = game.join("jars");
     let mods = game.join("sunrise-mods");
     fs::create_dir_all(&store)?;
     fs::create_dir_all(&mods)?;
-    let bridge = format!("fabric_{}_{}", id.replace('-', "_").chars().take(48).collect::<String>(),
-                         &format!("{:x}", Sha256::digest(id.as_bytes()))[..8]);
-    let bridge = if stackable { "stackable_bridge".to_owned() } else { bridge };
+    let bridge = format!(
+        "fabric_{}_{}",
+        id.replace('-', "_").chars().take(48).collect::<String>(),
+        &format!("{:x}", Sha256::digest(id.as_bytes()))[..8]
+    );
+    let bridge = if stackable {
+        "stackable_bridge".to_owned()
+    } else {
+        bridge
+    };
     let target = mods.join(format!("{bridge}.smod"));
     if target.try_exists()? {
-        return Err(io::Error::other(format!("{id}: resource bridge already installed")));
+        return Err(io::Error::other(format!(
+            "{id}: resource bridge already installed"
+        )));
     }
     fn hash(path: &Path) -> io::Result<String> {
         let mut source = File::open(path)?.take(LIMIT + 1);
@@ -341,40 +412,68 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
             digest.update(&buf[..count]);
         }
     }
-    let reference = JarRef::new(id.to_owned(), version.to_owned(), fingerprint)
-        .map_err(io::Error::other)?;
+    let reference =
+        JarRef::new(id.to_owned(), version.to_owned(), fingerprint).map_err(io::Error::other)?;
     let cached = reference.cache_path(&store);
     let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
-    writer.start_file("sunrise-mod.toml", zip::write::SimpleFileOptions::default())
+    writer
+        .start_file("sunrise-mod.toml", zip::write::SimpleFileOptions::default())
         .map_err(io::Error::other)?;
     if stackable {
-        writer.write_all(br#"id = "stackable_bridge"
+        writer.write_all(
+            br#"id = "stackable_bridge"
 name = "Stackable Bridge 1024"
 version = "0.3.0"
 description = "Experimental local stacks. Test on a new world. No Java execution."
 side = "both"
 api = "0.2"
 capabilities = ["registries"]
-"#)?;
+"#,
+        )?;
         // A registry marker follows the world's content selection and never checks disk per tick.
-        writer.start_file("data/stackable_bridge/sunrise/item/stack_rule.json",
-            zip::write::SimpleFileOptions::default()).map_err(io::Error::other)?;
+        writer
+            .start_file(
+                "data/stackable_bridge/sunrise/item/stack_rule.json",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .map_err(io::Error::other)?;
         writer.write_all(br#"{"template":"minecraft:stick","max_stack_size":1}"#)?;
-        writer.start_file("assets/stackable_bridge/items/stack_rule.json",
-            zip::write::SimpleFileOptions::default()).map_err(io::Error::other)?;
-        writer.write_all(br#"{"model":{"type":"minecraft:model","model":"minecraft:item/stick"}}"#)?;
+        writer
+            .start_file(
+                "assets/stackable_bridge/items/stack_rule.json",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .map_err(io::Error::other)?;
+        writer
+            .write_all(br#"{"model":{"type":"minecraft:model","model":"minecraft:item/stick"}}"#)?;
     } else {
         if let Ok(items) = &translation {
-            writeln!(writer, "id = \"{bridge}\"\nname = \"{id} (translated items)\"\nversion = \"0.3.0\"\nside = \"both\"\napi = \"0.2\"\ncapabilities = [\"registries\"]\nnamespaces = [\"{id}\"]\n\n[[jar]]\nid = \"{id}\"\nversion = \"{version}\"\nsha512 = \"{}\"", reference.sha512())?;
+            writeln!(
+                writer,
+                "id = \"{bridge}\"\nname = \"{id} (translated items)\"\nversion = \"0.3.0\"\nside = \"both\"\napi = \"0.2\"\ncapabilities = [\"registries\"]\nnamespaces = [\"{id}\"]\n\n[[jar]]\nid = \"{id}\"\nversion = \"{version}\"\nsha512 = \"{}\"",
+                reference.sha512()
+            )?;
             for item in items {
-                writer.start_file(format!("data/{id}/sunrise/item/{}.json", item.path),
-                    zip::write::SimpleFileOptions::default()).map_err(io::Error::other)?;
-                serde_json::to_writer(&mut writer, &serde_json::json!({
-                    "template": "minecraft:stick", "max_stack_size": item.stack
-                })).map_err(io::Error::other)?;
+                writer
+                    .start_file(
+                        format!("data/{id}/sunrise/item/{}.json", item.path),
+                        zip::write::SimpleFileOptions::default(),
+                    )
+                    .map_err(io::Error::other)?;
+                serde_json::to_writer(
+                    &mut writer,
+                    &serde_json::json!({
+                        "template": "minecraft:stick", "max_stack_size": item.stack
+                    }),
+                )
+                .map_err(io::Error::other)?;
             }
         } else {
-            writeln!(writer, "id = \"{bridge}\"\nname = \"{id} (resources only)\"\nversion = \"0.2.0\"\nside = \"both\"\napi = \"0.2\"\ncapabilities = [\"registries\"]\n\n[[jar]]\nid = \"{id}\"\nversion = \"{version}\"\nsha512 = \"{}\"", reference.sha512())?;
+            writeln!(
+                writer,
+                "id = \"{bridge}\"\nname = \"{id} (resources only)\"\nversion = \"0.2.0\"\nside = \"both\"\napi = \"0.2\"\ncapabilities = [\"registries\"]\n\n[[jar]]\nid = \"{id}\"\nversion = \"{version}\"\nsha512 = \"{}\"",
+                reference.sha512()
+            )?;
         }
     }
     let bytes = writer.finish().map_err(io::Error::other)?.into_inner();
@@ -410,8 +509,13 @@ capabilities = ["registries"]
             "Stackable Bridge 1024: enable in a new world under Mods & Data Packs".into()
         } else {
             match &translation {
-                Ok(items) => format!("{id}: {} plain items translated; {resources} assets/data. Enable in a new world under Mods & Data Packs.", items.len()),
-                Err(reason) => format!("{id}: {resources} assets/data files only; {code_summary}. Not translated: {reason}. Options > Mods"),
+                Ok(items) => format!(
+                    "{id}: {} plain items translated; {resources} assets/data. Enable in a new world under Mods & Data Packs.",
+                    items.len()
+                ),
+                Err(reason) => format!(
+                    "{id}: {resources} assets/data files only; {code_summary}. Not translated: {reason}. Options > Mods"
+                ),
             }
         },
         path: Some(target),
@@ -420,7 +524,10 @@ capabilities = ["registries"]
 
 /// Put the file `name` (at `path`) where the game finds it.
 pub fn install(path: &Path, name: &str, places: &Places) -> Result<Installed, String> {
-    if Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("jar")) {
+    if Path::new(name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("jar"))
+    {
         return fabric_layer(path, &places.game).map_err(|e| e.to_string());
     }
     // Starling: a Horizon package (`.hmod`) is a copy of it rewritten as Sunrise's, as the
@@ -814,10 +921,17 @@ mod tests {
     #[test]
     fn fabric_summary_reports_untranslated_code() {
         let meta = serde_json::json!({"entrypoints": {"main": ["Demo"], "client": ["Client"]}, "mixins": ["demo.mixins.json"]});
-        let names = ["Demo.class", "Client.class", "META-INF/jars/api.jar", "assets/demo/lang/en_us.json"]
-            .map(str::to_owned);
-        assert_eq!(fabric_code_summary(&meta, &names),
-            "2 classes, 2 entrypoint groups, 1 mixin configs, 1 nested jars");
+        let names = [
+            "Demo.class",
+            "Client.class",
+            "META-INF/jars/api.jar",
+            "assets/demo/lang/en_us.json",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            fabric_code_summary(&meta, &names),
+            "2 classes, 2 entrypoint groups, 1 mixin configs, 1 nested jars"
+        );
     }
 
     #[test]
@@ -826,41 +940,78 @@ mod tests {
         let jar = dir.join("probe.jar");
         let meta = br#"{"schemaVersion":1,"id":"jar_probe","version":"1.0","entrypoints":{"main":["bridgeprobe.Probe"]}}"#;
         let model = br#"{"model":{"type":"minecraft:model","model":"minecraft:item/stick"}}"#;
-        let places = Places { game: dir.clone(), resources: dir.join("resources") };
-        zip_of(&jar, &[
-            ("fabric.mod.json", meta),
-            ("bridgeprobe/Probe.class", fabric_item_bridge::PROBE_CLASS),
-            ("assets/jar_probe/items/cobalt_chip.json", model),
-            ("assets/jar_probe/items/amber_chip.json", model),
-        ]);
+        let places = Places {
+            game: dir.clone(),
+            resources: dir.join("resources"),
+        };
+        zip_of(
+            &jar,
+            &[
+                ("fabric.mod.json", meta),
+                ("bridgeprobe/Probe.class", fabric_item_bridge::PROBE_CLASS),
+                ("assets/jar_probe/items/cobalt_chip.json", model),
+                ("assets/jar_probe/items/amber_chip.json", model),
+            ],
+        );
         let result = install(&jar, "probe.jar", &places).unwrap();
         assert!(result.message.contains("2 plain items translated"));
         let path = result.path.unwrap();
         let package = sunrise_mod_package::Package::read(&path).unwrap();
-        let content = sunrise_mod_package::content::Content::read(&path, &package.manifest).unwrap();
+        let content =
+            sunrise_mod_package::content::Content::read(&path, &package.manifest).unwrap();
         assert_eq!(content.items.len(), 2);
-        assert!(content.items.iter().any(|i| i.id == "jar_probe:cobalt_chip" && i.max_stack_size == Some(21)));
-        assert!(content.items.iter().any(|i| i.id == "jar_probe:amber_chip" && i.max_stack_size == Some(64)));
+        assert!(
+            content
+                .items
+                .iter()
+                .any(|i| i.id == "jar_probe:cobalt_chip" && i.max_stack_size == Some(21))
+        );
+        assert!(
+            content
+                .items
+                .iter()
+                .any(|i| i.id == "jar_probe:amber_chip" && i.max_stack_size == Some(64))
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn fabric_layer_imports_multi_class_probe() {
         // Reuse the generated javac fixture (tools/make_fabric_probe.py).
-        let Ok(probe_dir)=std::env::var("FABRIC_PROBE_CLASSES") else{return};
-        let jar=Path::new(&probe_dir).join("Jar-MultiClass-Probe-1.0.0.jar");
-        let dir=scratch("fabric-multiclass");
-        let places=Places{game:dir.clone(),resources:dir.join("resources")};
-        let result=install(&jar,"Jar-MultiClass-Probe-1.0.0.jar",&places).unwrap();
-        assert!(result.message.contains("4 plain items translated"),"{}",result.message);
-        let path=result.path.unwrap();
-        let package=sunrise_mod_package::Package::read(&path).unwrap();
-        let content=sunrise_mod_package::content::Content::read(&path,&package.manifest).unwrap();
-        let expected=[("cobalt_chip",21),("amber_chip",64),("jade_chip",10),("onyx_chip",7)];
-        assert_eq!(content.items.len(),expected.len());
-        for (name,count) in expected {
-            assert!(content.items.iter().any(|item|item.id==format!("jar_multi_probe:{name}")
-                && item.max_stack_size==Some(count)));
+        let Ok(probe_dir) = std::env::var("FABRIC_PROBE_CLASSES") else {
+            return;
+        };
+        let jar = Path::new(&probe_dir).join("Jar-MultiClass-Probe-1.0.0.jar");
+        let dir = scratch("fabric-multiclass");
+        let places = Places {
+            game: dir.clone(),
+            resources: dir.join("resources"),
+        };
+        let result = install(&jar, "Jar-MultiClass-Probe-1.0.0.jar", &places).unwrap();
+        assert!(
+            result.message.contains("4 plain items translated"),
+            "{}",
+            result.message
+        );
+        let path = result.path.unwrap();
+        let package = sunrise_mod_package::Package::read(&path).unwrap();
+        let content =
+            sunrise_mod_package::content::Content::read(&path, &package.manifest).unwrap();
+        let expected = [
+            ("cobalt_chip", 21),
+            ("amber_chip", 64),
+            ("jade_chip", 10),
+            ("onyx_chip", 7),
+        ];
+        assert_eq!(content.items.len(), expected.len());
+        for (name, count) in expected {
+            assert!(
+                content
+                    .items
+                    .iter()
+                    .any(|item| item.id == format!("jar_multi_probe:{name}")
+                        && item.max_stack_size == Some(count))
+            );
         }
         fs::remove_dir_all(dir).unwrap();
     }
@@ -870,14 +1021,28 @@ mod tests {
         let dir = scratch("fabric-layer");
         let jar = dir.join("test.jar");
         let meta = br#"{"schemaVersion":1,"id":"demo","version":"1.0"}"#;
-        let places = Places { game: dir.clone(), resources: dir.join("resources") };
+        let places = Places {
+            game: dir.clone(),
+            resources: dir.join("resources"),
+        };
         zip_of(&jar, &[("fabric.mod.json", meta), ("Demo.class", b"test")]);
         assert!(install(&jar, "test.jar", &places).is_err());
         assert!(!dir.join("sunrise-mods").exists());
-        zip_of(&jar, &[("fabric.mod.json", meta), ("assets/demo/lang/en_us.json", b"{}")]);
+        zip_of(
+            &jar,
+            &[
+                ("fabric.mod.json", meta),
+                ("assets/demo/lang/en_us.json", b"{}"),
+            ],
+        );
         let added = install(&jar, "test.jar", &places).unwrap();
         assert_eq!(added.kind, Kind::Mod);
-        let cache = fs::read_dir(dir.join("jars")).unwrap().next().unwrap().unwrap().path();
+        let cache = fs::read_dir(dir.join("jars"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
         assert_eq!(fs::read(cache).unwrap(), fs::read(&jar).unwrap());
         assert!(sunrise_mod_package::Package::read(&added.path.unwrap()).is_ok());
         assert!(install(&jar, "test.jar", &places).is_err());
@@ -1206,5 +1371,3 @@ mod tests {
         assert!(places.game.join("resourcepacks/pack.zip").is_file());
     }
 }
-
-

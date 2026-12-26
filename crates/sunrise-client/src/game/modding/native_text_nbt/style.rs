@@ -5,7 +5,8 @@ use sunrise_client::component::untrusted_http_url;
 use sunrise_core::nbt::{self, Compound, Limits, Tag, numeric_int};
 use sunrise_core::text::parse_java_uuid;
 use sunrise_world::component_value::source::{
-    normalize_template_patch, text_color_name, text_shadow_color, validate_template_count,
+    checked_stack_int, normalize_template_patch, text_color_name, text_shadow_color,
+    validate_template_count,
 };
 
 pub(super) fn is_empty(style: &TextStyle) -> bool {
@@ -290,7 +291,18 @@ impl Codec<'_> {
 
 // ItemStackTemplate.MAP_CODEC.
 fn hover_count(tag: &Tag) -> Option<i32> {
-    let count = numeric_int(tag)?;
-    validate_template_count(count).ok()?;
-    Some(count)
+    checked_stack_int(tag).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hover_count_keeps_extended_range_and_rejects_narrowing() {
+        assert_eq!(hover_count(&Tag::Int(2048)), Some(2048));
+        assert_eq!(hover_count(&Tag::Int(i32::MAX)), Some(i32::MAX));
+        assert_eq!(hover_count(&Tag::Long(4294967396)), None);
+        assert_eq!(hover_count(&Tag::Int(0)), None);
+    }
 }

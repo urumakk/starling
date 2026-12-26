@@ -91,6 +91,8 @@ impl Game<'_> {
             builtin: &r.builtin,
             dynamic: &r.registries,
         };
+        // This is a tags/damage-registry projection, not the gameplay item catalog.
+        // Remote packet handling remains vanilla until stack-wire negotiation is wired.
         let mut items = Items::empty();
         for (key, registry) in READ_REGISTRIES {
             let Some(tags) = r.registries.tags.get(key) else {

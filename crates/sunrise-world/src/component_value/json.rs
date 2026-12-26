@@ -282,15 +282,7 @@ fn decode_json_int(value: &JsonValue) -> Result<i32, String> {
         return Err("expected integer".into());
     }
     let tag = json_to_tag(value).map_err(|error| error.to_string())?;
-    Ok(match tag {
-        Tag::Byte(v) => i32::from(v),
-        Tag::Short(v) => i32::from(v),
-        Tag::Int(v) => v,
-        Tag::Long(v) => v as i32,
-        Tag::Float(bits) => f32::from_bits(bits) as i32,
-        Tag::Double(bits) => f64::from_bits(bits) as i32,
-        _ => return Err("expected integer".into()),
-    })
+    source::checked_stack_int(&tag)
 }
 
 fn prepare_patch_json(
@@ -1286,8 +1278,21 @@ mod tests {
             decode(json!({"id": "minecraft:stone", "count": true})),
             Err(JsonError::Field { field, .. }) if field == "count"
         ));
+        for count in [100, 1024, 2048, i32::MAX] {
+            assert_eq!(
+                decode(json!({"id": "minecraft:stone", "count": count}))
+                    .unwrap()
+                    .unwrap()
+                    .count,
+                count
+            );
+        }
         assert!(matches!(
-            decode(json!({"id": "minecraft:stone", "count": 100})),
+            decode(json!({"id": "minecraft:stone", "count": 4294967396_i64})),
+            Err(JsonError::Field { field, .. }) if field == "count"
+        ));
+        assert!(matches!(
+            decode(json!({"id": "minecraft:stone", "count": 0})),
             Err(JsonError::Field { field, .. }) if field == "count"
         ));
         assert!(matches!(

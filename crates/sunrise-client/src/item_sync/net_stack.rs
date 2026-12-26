@@ -509,8 +509,112 @@ pub(crate) fn network_stack_projecting(
     s: &ItemStack,
     projected: &dyn Fn(&Admitted),
 ) -> Stack {
+    network_stack_projecting_mode(item_id, synced_id, s, projected, StackWireMode::Vanilla)
+}
+
+// The connection handshake must establish both sides' agreement before it
+// constructs ExtendedV1. No brand or locally enabled mod implies agreement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StackWireMode {
+    Vanilla,
+    #[allow(dead_code)] // Experimental until the connection handshake is wired.
+    ExtendedV1,
+}
+
+impl StackWireMode {
+    #[allow(dead_code)] // Experimental handshake capability.
+    pub(crate) const CAPABILITY: &'static [u8] = &[1];
+    #[allow(dead_code)] // Not called by the legacy route.
+    pub(crate) fn from_exchange(offered: &[u8], answered: &[u8]) -> Self {
+        if offered == Self::CAPABILITY && answered == Self::CAPABILITY {
+            Self::ExtendedV1
+        } else {
+            Self::Vanilla
+        }
+    }
+
+    fn max(self) -> i32 {
+        match self {
+            Self::Vanilla => 99,
+            Self::ExtendedV1 => i32::MAX,
+        }
+    }
+
+    #[allow(dead_code)] // Used by the experimental preflight.
+    fn checked_count(self, count: u32) -> Result<i32, &'static str> {
+        let count = i32::try_from(count).map_err(|_| "stack count exceeds wire representation")?;
+        if (1..=self.max()).contains(&count) {
+            Ok(count)
+        } else {
+            Err("stack count exceeds negotiated wire limit")
+        }
+    }
+
+    #[allow(dead_code)] // Used by the experimental preflight.
+    fn checked_max(self, maximum: i32) -> Result<i32, &'static str> {
+        if (1..=self.max()).contains(&maximum) {
+            Ok(maximum)
+        } else {
+            Err("stack maximum exceeds negotiated wire limit")
+        }
+    }
+}
+
+/// Preflight the whole modeled stack tree before encoding. Never send a
+/// partial stack or strip an extended maximum on the checked path.
+#[allow(dead_code)] // Experimental; no live packet route uses this yet.
+pub(crate) fn try_network_stack_projecting(
+    item_id: &dyn Fn(&str) -> i32,
+    synced_id: &dyn Fn(&str, &str) -> Option<i32>,
+    s: &ItemStack,
+    projected: &dyn Fn(&Admitted),
+    mode: StackWireMode,
+) -> Result<Stack, &'static str> {
+    let mut pending = vec![(s, 0usize)];
+    while let Some((stack, depth)) = pending.pop() {
+        if depth > 64 {
+            return Err("nested stack exceeds wire depth");
+        }
+        mode.checked_count(stack.count)?;
+        if item_id(&stack.item) <= 0 {
+            return Err("unregistered wire item");
+        }
+        if let Some(data) = stack.data() {
+            if let Some(maximum) = data.other("minecraft:max_stack_size") {
+                let sunrise_core::nbt::Tag::Int(maximum) = maximum else {
+                    return Err("invalid wire stack maximum");
+                };
+                mode.checked_max(*maximum)?;
+            }
+            pending.extend(data.charged.iter().map(|child| (child, depth + 1)));
+            pending.extend(data.bundle_contents.iter().map(|child| (child, depth + 1)));
+            pending.extend(data.container.iter().map(|(_, child)| (child, depth + 1)));
+        }
+    }
+    Ok(network_stack_projecting_mode(
+        item_id, synced_id, s, projected, mode,
+    ))
+}
+
+fn network_stack_projecting_mode(
+    item_id: &dyn Fn(&str) -> i32,
+    synced_id: &dyn Fn(&str, &str) -> Option<i32>,
+    s: &ItemStack,
+    projected: &dyn Fn(&Admitted),
+    mode: StackWireMode,
+) -> Stack {
     let enchantment_id = |name: &str| synced_id("minecraft:enchantment", name);
-    let mut stack = Stack::new(item_id(&s.item), s.count as i32);
+    // Checked narrowing: a count above i32::MAX saturates with a warning
+    // instead of wrapping negative on the wire.
+    let wire_count = i32::try_from(s.count).unwrap_or_else(|_| {
+        log::warn!(
+            "Clamping count {} of {} to i32::MAX for network",
+            s.count,
+            s.item
+        );
+        i32::MAX
+    });
+    let mut stack = Stack::new(item_id(&s.item), wire_count);
     if stack.item <= 0 {
         log::warn!("Cannot send item {}: no registered network id", s.item);
     }
@@ -772,7 +876,7 @@ pub(crate) fn network_stack_projecting(
             let charged = d
                 .charged
                 .iter()
-                .map(|c| network_stack_projecting(item_id, synced_id, c, projected))
+                .map(|c| network_stack_projecting_mode(item_id, synced_id, c, projected, mode))
                 .collect();
             stack.added.push((
                 sunrise_protocol::item::component::CHARGED_PROJECTILES,
@@ -790,7 +894,7 @@ pub(crate) fn network_stack_projecting(
                 .map(|(slot, s)| {
                     (
                         i32::from(*slot),
-                        network_stack_projecting(item_id, synced_id, s, projected),
+                        network_stack_projecting_mode(item_id, synced_id, s, projected, mode),
                     )
                 })
                 .collect();
@@ -819,7 +923,7 @@ pub(crate) fn network_stack_projecting(
             let contents = d
                 .bundle_contents
                 .iter()
-                .map(|c| network_stack_projecting(item_id, synced_id, c, projected))
+                .map(|c| network_stack_projecting_mode(item_id, synced_id, c, projected, mode))
                 .collect();
             stack.added.push((
                 sunrise_protocol::item::component::BUNDLE_CONTENTS,
@@ -928,12 +1032,17 @@ pub(crate) fn network_stack_projecting(
             .push(sunrise_protocol::item::component::MAX_STACK_SIZE);
     } else if let Some(sunrise_core::nbt::Tag::Int(n)) =
         s.data().and_then(|d| d.other("minecraft:max_stack_size"))
-        && (1..=99).contains(n)
+        && mode.checked_max(*n).is_ok()
     {
         stack.added.push((
             sunrise_protocol::item::component::MAX_STACK_SIZE,
             sunrise_protocol::item::Component::Int(*n),
         ));
+    }
+    if mode == StackWireMode::Vanilla && s.data().is_some_and(|d|
+        matches!(d.other("minecraft:max_stack_size"), Some(sunrise_core::nbt::Tag::Int(n)) if *n > 99))
+    {
+        log::debug!("Unnegotiated extended maximum on {}; legacy encoding omits it", s.item);
     }
     // The component as loaded, so a translatable name stays one.
     if let Some(name) = s.data().and_then(|d| d.saved_other("minecraft:item_name")) {
@@ -1484,6 +1593,66 @@ mod tests {
         assert_eq!(
             stack.component(component::INSTRUMENT),
             Some(&Component::Instrument(1))
+        );
+    }
+}
+
+#[cfg(test)]
+mod extended_stack_wire_tests {
+    use super::*;
+
+    #[test]
+    fn negotiated_limits_are_explicit_and_versioned() {
+        for (offer, answer) in [
+            (&[][..], &[1][..]),
+            (&[1][..], &[][..]),
+            (&[1][..], &[2][..]),
+        ] {
+            assert_eq!(
+                StackWireMode::from_exchange(offer, answer),
+                StackWireMode::Vanilla
+            );
+        }
+        let extended = StackWireMode::from_exchange(&[1], &[1]);
+        assert_eq!(extended, StackWireMode::ExtendedV1);
+        assert_eq!(extended.checked_count(i32::MAX as u32), Ok(i32::MAX));
+        assert!(extended.checked_count(u32::MAX).is_err());
+        assert!(StackWireMode::Vanilla.checked_max(2048).is_err());
+        assert_eq!(extended.checked_max(2048), Ok(2048));
+    }
+
+    #[test]
+    fn checked_nested_stack_rejects_incompatible_peer() {
+        let mut child = ItemStack::new("minecraft:stone", 1024);
+        child.data_mut().set_other(
+            "minecraft:max_stack_size",
+            Some(sunrise_core::nbt::Tag::Int(2048)),
+        );
+        let mut parent = ItemStack::new("minecraft:bundle", 1);
+        parent.data_mut().bundle_contents.push(child);
+        let ids = |_: &str| 1;
+        let synced = |_: &str, _: &str| None;
+        assert!(
+            try_network_stack_projecting(&ids, &synced, &parent, &|_| (), StackWireMode::Vanilla)
+                .is_err()
+        );
+        let wire = try_network_stack_projecting(
+            &ids,
+            &synced,
+            &parent,
+            &|_| (),
+            StackWireMode::ExtendedV1,
+        )
+        .unwrap();
+        let Some(sunrise_protocol::item::Component::Stacks(children)) =
+            wire.component(sunrise_protocol::item::component::BUNDLE_CONTENTS)
+        else {
+            panic!("missing bundle");
+        };
+        assert_eq!(children[0].count, 1024);
+        assert_eq!(
+            children[0].component(sunrise_protocol::item::component::MAX_STACK_SIZE),
+            Some(&sunrise_protocol::item::Component::Int(2048))
         );
     }
 }

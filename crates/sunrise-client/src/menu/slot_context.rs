@@ -1,7 +1,7 @@
 //! The live slot view lent to a `menu_slot_rules` ask.
 use super::{
-    CONTAINER_MAX, Env, GRID, ItemStack, Kind, LinkedSlots, MAIN, Menu, PLAYER, RESULT, Role, Slot,
-    SlotContext, SlotRules, item_max_stack, limit_slot_max_for, vanilla_may_pickup_for_role,
+    Env, GRID, ItemStack, Kind, LinkedSlots, MAIN, Menu, PLAYER, RESULT, Role, Slot, SlotContext,
+    SlotRules, item_max_stack, limit_slot_max_for, vanilla_may_pickup_for_role,
     vanilla_may_place_for_role, vanilla_slot_max_for_role,
 };
 use mod_api::MenuContainer;
@@ -185,7 +185,12 @@ impl<'a> LiveSlotRules<'a> {
                 None,
                 false,
             ),
-            vanilla_slot_max_for_role(self.kind, slot, stack),
+            vanilla_slot_max_for_role(
+                self.kind,
+                slot,
+                stack,
+                env.items.stack_policy().container_max(),
+            ),
         )
     }
 
@@ -210,7 +215,7 @@ impl<'a> LiveSlotRules<'a> {
         let own = self.vanilla_answers(env, slot, stack);
         let item_max = item_max_stack(env.items, stack);
         let (place, _, max) = if let Some(id) = self.registry_id {
-            apply_menu_slot_rules(
+            apply_menu_slot_rules_with_policy(
                 env.slot_rules,
                 id,
                 slot.index,
@@ -218,6 +223,7 @@ impl<'a> LiveSlotRules<'a> {
                 self.slot_context(env, slot),
                 own,
                 item_max,
+                env.items.stack_policy(),
             )
         } else {
             (own.0, true, own.2.min(item_max))
@@ -248,7 +254,7 @@ impl<'a> LiveSlotRules<'a> {
             return Some(true);
         };
         Some(
-            apply_menu_slot_rules(
+            apply_menu_slot_rules_with_policy(
                 env.slot_rules,
                 id,
                 slot.index,
@@ -256,6 +262,7 @@ impl<'a> LiveSlotRules<'a> {
                 self.slot_context(env, slot),
                 self.vanilla_answers(env, slot, stack),
                 item_max_stack(env.items, stack),
+                env.items.stack_policy(),
             )
             .1,
         )
@@ -265,7 +272,7 @@ impl<'a> LiveSlotRules<'a> {
 /// Apply the scoped rule to a slot's own answers (`may_place`, `may_pickup` and the maximum, in
 /// that order), then enforce its item cap. The rules are asked directly at each live slot check,
 /// only for a menu type a part answers; with none lent the slot's answers stand.
-pub fn apply_menu_slot_rules(
+pub fn apply_menu_slot_rules_with_policy(
     rules: Option<&dyn SlotRules>,
     menu: &str,
     slot: usize,
@@ -273,6 +280,7 @@ pub fn apply_menu_slot_rules(
     context: SlotContext<'_>,
     own: (bool, bool, u32),
     item_max: u32,
+    policy: sunrise_world::item_defaults::StackPolicy,
 ) -> (bool, bool, u32) {
     let (mut may_place, mut may_pickup, mut max_stack) = own;
     if let Some(rules) = rules.filter(|rules| rules.listens(menu)) {
@@ -286,6 +294,33 @@ pub fn apply_menu_slot_rules(
             &mut max_stack,
         );
     }
-    let max_stack = max_stack.min(CONTAINER_MAX).min(item_max);
+    let max_stack = max_stack.min(policy.container_max()).min(item_max);
     (may_place, may_pickup, max_stack)
+}
+
+#[cfg(test)]
+mod stack_policy_tests {
+    use super::*;
+    use sunrise_world::item_defaults::StackPolicy;
+
+    #[test]
+    fn bridge_menu_slot_keeps_override_and_special_limit() {
+        let stack = ItemStack::new("minecraft:stone", 1);
+        let apply = |own, policy| {
+            apply_menu_slot_rules_with_policy(
+                None,
+                "minecraft:generic_9x3",
+                0,
+                &stack,
+                SlotContext::default(),
+                (true, true, own),
+                2048,
+                policy,
+            )
+            .2
+        };
+        assert_eq!(apply(u32::MAX, StackPolicy::VANILLA), 99);
+        assert_eq!(apply(u32::MAX, StackPolicy::LEGACY), 2048);
+        assert_eq!(apply(1, StackPolicy::LEGACY), 1);
+    }
 }

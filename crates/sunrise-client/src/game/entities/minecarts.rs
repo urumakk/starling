@@ -568,7 +568,12 @@ impl Minecart {
     pub(super) fn container_signal(slots: &[Option<ItemStack>], items: &Items) -> i32 {
         let mut total = 0.0f32;
         for s in slots.iter().flatten() {
-            let max = items.get(&s.item).map_or(64, |i| i.max_stack).min(64);
+            let max = if items.stack_policy() == sunrise_world::item_defaults::StackPolicy::VANILLA
+            {
+                items.get(&s.item).map_or(64, |i| i.max_stack).min(64)
+            } else {
+                sunrise_client::items::item_max_stack(items, s)
+            };
             total += s.count as f32 / max as f32;
         }
         total /= slots.len().max(1) as f32;

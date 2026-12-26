@@ -229,7 +229,7 @@ impl std::error::Error for CustomBundleError {}
 ///
 /// Every entry goes through the one persistent-stack decoder,
 /// [`crate::item_nbt::item_from_persistent_nbt`] (a numeric `count` read through
-/// `Number.intValue` and kept in 1..=99, persistent components only, no refused consume
+/// a checked numeric conversion and kept in 1..=i32::MAX, persistent components only, no refused consume
 /// effects), plus the item registry check of `Item.CODEC`, which that decoder leaves to its
 /// callers. Extra entry keys are ignored there and dropped on re-encode, as
 /// `ItemStackTemplate.MAP_CODEC` does. Any non-list tag or any entry the decoder or the registry
@@ -323,7 +323,11 @@ fn leaf_weight(items: &Items, stack: &ItemStack) -> Result<Fraction, ExcessiveWe
         return Ok(Fraction::ONE);
     }
     let max = i32::try_from(max_stack(items, stack)).map_err(|_| ExcessiveWeight)?;
-    Fraction::new(1, max)
+    // Stackable's BundleContentsMixin: penalty/max only when the effective
+    // maximum is the configured one; beehive (above) and nesting keep
+    // their own weights.
+    let (numerator, denominator) = items.stack_policy().bundle_weight_parts(max);
+    Fraction::new(numerator, denominator)
 }
 
 /// One container being weighed: its stacks, the next to weigh, its total so far, how many
@@ -1742,10 +1746,10 @@ mod custom_bundle_tests {
                 ]),
             ),
             (
-                "count_above_99",
+                "count_above_representation",
                 Tag::compound([
                     ("id", Tag::String("minecraft:stone".into())),
-                    ("count", Tag::Int(200)),
+                    ("count", Tag::Long(i64::from(i32::MAX) + 1)),
                 ]),
             ),
             (

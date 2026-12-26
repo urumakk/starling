@@ -72,7 +72,7 @@ mod tests {
                 );
                 let stack = ItemStack::new("minecraft:emerald", 1);
                 let accepts = |game: &crate::game::Game<'_>, stack: &ItemStack| {
-                    sunrise_client::menu::apply_menu_slot_rules(
+                    sunrise_client::menu::apply_menu_slot_rules_with_policy(
                         Some(game as &dyn sunrise_client::menu::SlotRules),
                         "pot:menu",
                         0,
@@ -80,6 +80,7 @@ mod tests {
                         sunrise_client::menu::SlotContext::default(),
                         (true, true, 64),
                         64,
+                        game.items().stack_policy(),
                     )
                     .0
                 };

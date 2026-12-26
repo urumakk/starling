@@ -840,6 +840,7 @@ impl BlockBindings {
 /// normal worlds load their catalog from the resource snapshot.
 #[derive(Clone, Default)]
 pub struct Items {
+    stack_policy: sunrise_world::item_defaults::StackPolicy,
     pub items: HashMap<Arc<str>, ItemInfo>,
     /// Shared Block.getItem snapshot, including blocks sharing another block's item.
     pub block_items: Arc<HashMap<String, String>>,
@@ -1623,6 +1624,7 @@ impl Items {
         }
         let registry_order = registry_order(root, &order);
         let mut table = Self {
+            stack_policy: defaults.stack_policy(),
             items,
             block_items: Default::default(),
             suspicious_stew_effects: Arc::new(bindings.stew_effects_by_item()),
@@ -1781,6 +1783,10 @@ impl Items {
     /// Use the server's loaded loot-table snapshot for item and block drops.
     pub fn set_loot_tables(&mut self, tables: Arc<sunrise_world::loot::LootTables>) {
         self.loot = tables;
+    }
+
+    pub fn stack_policy(&self) -> sunrise_world::item_defaults::StackPolicy {
+        self.stack_policy
     }
 
     pub fn get(&self, id: &str) -> Option<&ItemInfo> {
@@ -6668,16 +6674,20 @@ pub fn take_held_drop(
 /// when the data carries one (`!minecraft:max_stack_size` pinning it to 1),
 /// else the item's own maximum and 64 for an item the registry does not know.
 pub fn item_max_stack(items: &Items, stack: &ItemStack) -> u32 {
-    let patched = stack.data().and_then(|d| {
-        if d.other("!minecraft:max_stack_size").is_some() {
-            return Some(1);
-        }
-        match d.other("minecraft:max_stack_size") {
-            Some(sunrise_core::nbt::Tag::Int(n)) if (1..=99).contains(n) => Some(*n as u32),
-            _ => None,
-        }
-    });
-    patched.unwrap_or_else(|| items.get(&stack.item).map_or(64, |i| i.max_stack))
+    let info = items.get(&stack.item);
+    // Unknown items historically fall back to 64 unless explicitly patched.
+    if info.is_none()
+        && stack.data().is_none_or(|d| {
+            d.other("minecraft:max_stack_size").is_none()
+                && d.other("!minecraft:max_stack_size").is_none()
+        })
+    {
+        return 64;
+    }
+    stack
+        .effective_max_stack_size(info)
+        .filter(|&max| (1..=i64::from(i32::MAX)).contains(&max))
+        .map_or(1, |max| max as u32)
 }
 
 #[cfg(test)]

@@ -358,10 +358,7 @@ pub fn decode_component(id: &str, t: &Tag, reg: &Registries) -> Result<(), Strin
             Ok(())
         }
         "minecraft:max_stack_size" => {
-            let v = int_of(t).ok_or("Not a number")?;
-            if !(1..=99).contains(&v) {
-                return Err(format!("Value must be within range [1;99]: {v}"));
-            }
+            sunrise_world::component_value::source::checked_stack_int(t)?;
             Ok(())
         }
         // Enchantable.CODEC: a record with one required positive integer.

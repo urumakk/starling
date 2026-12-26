@@ -2244,13 +2244,13 @@ impl Game<'_> {
                 self.roll_block_loot(pos, state, entity, roll)
             });
             self.native_block_loot(pos, state, None, None, Some(radius), &mut drops);
-            let items = self.res.items();
+            let items = self.items();
             for stack in drops {
                 if &*stack.item == "minecraft:air" || stack.count == 0 {
                     continue;
                 }
                 add_or_append_stack(dropped, stack, pos, &|s| {
-                    items.get(&s.item).map_or(64, |i| i.max_stack)
+                    sunrise_client::items::item_max_stack(items, s)
                 });
             }
         }

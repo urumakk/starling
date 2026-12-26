@@ -836,6 +836,14 @@ impl Game<'_> {
             return Ok(None);
         };
         let count = Self::int(ctx, "count").unwrap_or(1).max(1) as u32;
+        // Operational budget, separate from representation: one `/item`
+        // may not materialise an absurd stack. `/give` does not pass here.
+        let budget = self.items().stack_policy().command_budget();
+        if count > budget {
+            return Err(CommandError::new(Text::literal(format!(
+                "Count {count} exceeds the command budget of {budget}"
+            ))));
+        }
         self.command_item_stack(input, count).map(Some)
     }
     /// `ItemInput.createItemStack`, shared by vanilla commands and native arguments.
@@ -1002,17 +1010,15 @@ impl Game<'_> {
                     }
                     "minecraft:set_count" => {
                         let n = int(&m["count"], rng);
+                        // i64: count near i32::MAX plus n must not overflow
+                        // before the clamp (panic in debug, wrap in release).
                         let base = if m["add"].as_bool() == Some(true) {
-                            stack.count as i32
+                            i64::from(stack.count)
                         } else {
                             0
                         };
-                        let max = self
-                            .res
-                            .items()
-                            .get(&stack.item)
-                            .map_or(64, |i| i.max_stack);
-                        stack.count = (base + n).clamp(0, max as i32) as u32;
+                        let max = self.stack_max_size(&stack);
+                        stack.count = (base + i64::from(n)).clamp(0, i64::from(max)) as u32;
                     }
                     "minecraft:limit_count" => {
                         let min = m["limit"]["min"].as_i64().or(m["limit"].as_i64());
@@ -1220,10 +1226,7 @@ impl Game<'_> {
     /// `ItemStack.getMaxStackSize`: the max_stack_size component, else the
     /// item's.
     pub(in crate::game) fn stack_max_size(&self, s: &ItemStack) -> u32 {
-        if let Some(Tag::Int(n)) = s.data().and_then(|d| d.other("minecraft:max_stack_size")) {
-            return (*n).clamp(1, 99) as u32;
-        }
-        self.items().get(&s.item).map_or(64, |i| i.max_stack)
+        sunrise_client::items::item_max_stack(self.items(), s)
     }
     fn parse_inline_item_modifier(raw: &str) -> R<serde_json::Value> {
         let (tag, _) =
@@ -1601,7 +1604,9 @@ impl Game<'_> {
             Some(Arg::Item(p)) => Some(p.clone()),
             _ => None,
         };
-        let mut count = 0;
+        // i64 accumulator: two large stacks must not overflow the sum;
+        // the command contract stays i32, saturated on return below.
+        let mut count: i64 = 0;
         for o in owners {
             if let Owner::Block(p) = o
                 && self.block_container_size(p).is_none()
@@ -1613,7 +1618,7 @@ impl Game<'_> {
             }
             let slots = self.command_slots(&o, &slot_name)?;
             if predicate.is_none() {
-                count += slots.len() as i32;
+                count += slots.len() as i64;
                 continue;
             }
             for s in slots {
@@ -1622,11 +1627,11 @@ impl Game<'_> {
                         .as_ref()
                         .is_some_and(|p| self.stack_matches(p, &stack))
                 {
-                    count += stack.count as i32;
+                    count += i64::from(stack.count);
                 }
             }
         }
-        Ok((count > 0, count))
+        Ok((count > 0, count.min(i64::from(i32::MAX)) as i32))
     }
 }
 

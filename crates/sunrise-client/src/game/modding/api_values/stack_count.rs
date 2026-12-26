@@ -19,6 +19,11 @@ impl TryIntoEnginePreservingCount for ApiStack {
         &self,
         items: &Items,
     ) -> Result<EngineStack, StackWriteError> {
+        if self.count() > i32::MAX as u32 {
+            return Err(StackWriteError::CountExceeded {
+                maximum: i32::MAX as u32,
+            });
+        }
         let mut single = self.clone();
         single
             .set_count(1)
@@ -49,7 +54,12 @@ impl TryIntoEngine for ApiStack {
     fn try_into_engine(&self, items: &Items) -> Result<EngineStack, Self::Error> {
         let (id, definition) = stack_item_definition(self.item(), items)?;
         let mut stack = encode_stack(self, id.clone())?;
-        admit_stack_limits(&mut stack, definition, self.damage_component())?;
+        admit_stack_limits(
+            &mut stack,
+            definition,
+            self.damage_component(),
+            items.stack_policy(),
+        )?;
         Ok(stack)
     }
 }
@@ -73,8 +83,12 @@ pub(super) fn admit_stack_limits(
     stack: &mut EngineStack,
     definition: &ItemInfo,
     damage: Option<u32>,
+    policy: sunrise_world::item_defaults::StackPolicy,
 ) -> Result<(), StackWriteError> {
-    let Some(maximum @ 1..=99) = stack.effective_max_stack_size(Some(definition)) else {
+    let Some(maximum) = stack
+        .effective_max_stack_size(Some(definition))
+        .filter(|maximum| policy.admits_maximum(*maximum))
+    else {
         return Err(StackWriteError::InvalidMaximum);
     };
     let max_damage = "minecraft:max_damage";

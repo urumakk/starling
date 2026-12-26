@@ -128,7 +128,12 @@ pub(in crate::game) fn prepare_component_edit(
         Some(ComponentEdit::Value(_)) => Some(&fields),
         _ => None,
     })?;
-    admit_stack_limits(&mut fields, definition, record.damage_component())?;
+    admit_stack_limits(
+        &mut fields,
+        definition,
+        record.damage_component(),
+        items.stack_policy(),
+    )?;
 
     let gear = GearEdits {
         enchantments: edits.component(ENCHANTMENTS).is_some(),

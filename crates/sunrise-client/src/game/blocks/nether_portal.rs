@@ -1886,13 +1886,15 @@ impl Game<'_> {
                 .collect();
             if let Some(item) = arrival {
                 let mut cells = sunrise_client::entities::ItemCells::new(&items);
-                sunrise_client::entities::merge_with_neighbours(
+                sunrise_client::entities::merge_with_neighbours_recording_policy(
                     &mut items,
                     &mut removed,
                     &mut cells,
                     item,
                     false,
                     &|stack| self.stack_max_size(stack).max(1),
+                    self.items().stack_policy(),
+                    &mut |_| {},
                 );
             }
             let mut removed = removed.into_iter();

@@ -64,9 +64,7 @@ impl Game<'_> {
         let count = if button == 0 {
             1
         } else if self.creative_inventory_open() {
-            let max = world_items!(self)
-                .get(&old.item)
-                .map_or(64, |i| i.max_stack);
+            let max = sunrise_client::items::item_max_stack(world_items!(self), &old);
             old.count.min(max)
         } else {
             old.count
@@ -105,7 +103,7 @@ impl Game<'_> {
         }
         let shown = self.creative_display_stack(slot);
         let catalog = world_items!(self);
-        let max = |s: &ItemStack| catalog.get(&s.item).map_or(64, |i| i.max_stack);
+        let max = |s: &ItemStack| sunrise_client::items::item_max_stack(catalog, s);
         match click_display(&mut self.carried, shown.as_ref(), max, button, input) {
             DisplayClick::Hotbar(i, stack) if i < self.inventory.len() => {
                 self.inventory[i] = Some(stack);
@@ -1069,7 +1067,7 @@ impl Game<'_> {
         {
             return true;
         }
-        let max = |items: &Items, s: &ItemStack| items.get(&s.item).map_or(64, |i| i.max_stack);
+        let max = sunrise_client::items::item_max_stack;
         let shift = held_shift;
         if slot >= 300
             && let Some(key) = self.container

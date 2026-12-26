@@ -429,7 +429,8 @@ pub fn throwable_from_nbt_with_items(
     Some(p)
 }
 
-/// `ThrowableItemProjectile.readAdditionalSaveData` without a loaded item catalog.
+/// Test-only decoder without a loaded item catalog. Live callers must supply the catalog.
+#[cfg(test)]
 pub fn throwable_from_nbt(tag: &Tag, player: Option<[i32; 4]>) -> Option<Projectile> {
     throwable_from_nbt_with_items(tag, player, &crate::items::Items::default())
 }
