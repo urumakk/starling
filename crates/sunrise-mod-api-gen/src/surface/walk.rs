@@ -179,7 +179,7 @@ impl<'i, 'a> Walker<'i, 'a> {
             if let Ok(Found::Item(id)) = self.index.resolve_rooted_path(module, path) {
                 let target = outside
                     .external_item_path(self.index, id)
-                    .map_or_else(|| Target::Item(id), Target::OutsideItem);
+                    .map_or(Target::Item(id), Target::OutsideItem);
                 return Ok(Some(target));
             }
         }
