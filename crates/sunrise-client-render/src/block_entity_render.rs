@@ -117,9 +117,18 @@ pub fn diffuse(normal: Vec3, lights: (Vec3, Vec3)) -> f32 {
 pub fn vertex_light(packed: u8) -> u32 {
     (u32::from(packed >> 4) * 16) | ((u32::from(packed & 15) * 16) << 8)
 }
+#[cfg(test)]
+thread_local! {
+    static TEST_CHRISTMAS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `ChestRenderer.xmasTextures`: `SpecialDates.isExtendedChristmas` (24 to 26
 /// December in the local time zone), read once when the renderer is created.
 fn extended_christmas() -> bool {
+    #[cfg(test)]
+    if let Some(value) = TEST_CHRISTMAS.get() {
+        return value;
+    }
     use chrono::Datelike;
     static XMAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *XMAS.get_or_init(|| {
