@@ -352,7 +352,7 @@ mod tests {
                 let stack = value.unwrap();
                 assert_eq!(stack.count, count);
                 let canonical = template_value(&stack, &Registry).unwrap();
-                assert!(canonical.to_tag().is_err());
+                assert_eq!(canonical.to_tag().is_ok(), count > 0);
                 assert_eq!(
                     template_from_parts(
                         &canonical.item,
@@ -590,10 +590,10 @@ mod tests {
             Component::Raw(vec![1, 1, 0x40, 0, 0, 0]).hash(5, &Registry),
             None
         );
-        for count in [-1, 100] {
-            let bundle = Component::Stacks(vec![Stack::new(1, count)]);
-            assert_eq!(bundle.hash(k::BUNDLE_CONTENTS, &Registry), None);
-        }
+        let invalid = Component::Stacks(vec![Stack::new(1, -1)]);
+        assert_eq!(invalid.hash(k::BUNDLE_CONTENTS, &Registry), None);
+        let extended = Component::Stacks(vec![Stack::new(1, 100)]);
+        assert!(extended.hash(k::BUNDLE_CONTENTS, &Registry).is_some());
     }
 
     #[test]
