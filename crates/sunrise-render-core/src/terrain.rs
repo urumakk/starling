@@ -253,4 +253,3 @@ mod tests {
         assert_eq!(inst[3], 1.0 / UV_STEPS);
     }
 }
-
