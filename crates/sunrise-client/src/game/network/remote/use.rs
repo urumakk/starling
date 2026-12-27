@@ -29,9 +29,9 @@ fn best_mining_slot(
 }
 
 impl Game<'_> {
-    /// Select on the local window before START so the integrated server sees
-    /// the same tool for progress, durability and loot. Sneak keeps manual control.
-    fn select_mining_tool(&mut self, state: BlockStateId) {
+    /// Preview a private survival tool for progress and the prediction hook.
+    /// The caller sends the selection only for an accepted START.
+    fn select_mining_tool(&mut self, state: BlockStateId) -> Option<usize> {
         if self.integrated.is_none()
             || self.is_published()
             || self.mode_id() != 0
@@ -39,15 +39,13 @@ impl Game<'_> {
             || self.remote_shift_down()
             || self.held_mapping(sunrise_client::actions::Action::Sneak)
         {
-            return;
+            return None;
         }
         let items = self.res.items();
-        if items.get("auto_tool_bridge:enabled").is_none() {
-            return;
-        }
+        items.get("auto_tool_bridge:enabled")?;
         let facts = self.res.facts().get(state);
         if facts.hardness <= 0.0 {
-            return;
+            return None;
         }
         let slot = best_mining_slot(self.selected, facts.requires_tool, |index| {
             let stack = self.inventory.get(index)?.as_ref()?;
@@ -55,19 +53,22 @@ impl Game<'_> {
                 return None;
             }
             let max = items.mining_damage_capacity(stack);
-            if index != self.selected && max > 0 && max.saturating_sub(stack.damage) <= 1 {
+            // A tool component can charge more than one point per block.
+            // Never pick a different tool that this hit alone could exhaust.
+            if index != self.selected
+                && max > 0
+                && max.saturating_sub(stack.damage) <= items.mining_damage(stack).unwrap_or(1)
+            {
                 return None;
             }
             Some((
                 items.mining_speed(Some(stack), &facts.name),
                 !facts.requires_tool || items.correct_for_drops(Some(stack), &facts.name),
             ))
-        });
-        if let Some(slot) = slot
-            && self.select_hotbar_slot(slot).is_ok()
-        {
-            self.remote_send_carried();
-        }
+        })?;
+        let previous = self.selected;
+        self.select_hotbar_slot(slot).ok()?;
+        Some(previous)
     }
 
     /// `Consumable.onConsumeTick` for another player using a consumable: the
@@ -187,9 +188,12 @@ impl Game<'_> {
         if start && same && running {
             return true;
         }
-        if !same || start {
-            self.select_mining_tool(state);
-        }
+        // A debug stick deliberately sends START without predicting a break.
+        let previous_slot = if !debug_stick && (!same || start) {
+            self.select_mining_tool(state)
+        } else {
+            None
+        };
         // The server's own getDestroyProgress: under water, off the ground,
         // with haste, fatigue and efficiency, so the client stops digging
         // when the server is done too (#1254).
@@ -197,7 +201,13 @@ impl Game<'_> {
         if !same || start {
             let proposed = if progress >= 1.0 { 1.0 } else { 0.0 };
             if self.veto_mining_prediction(hit.pos, hit.face, true, proposed) {
+                if let Some(previous) = previous_slot {
+                    self.selected = previous;
+                }
                 return false;
+            }
+            if previous_slot.is_some() {
+                self.remote_send_carried();
             }
             // startDestroyBlock aborts only a break that is running; a target left by a stop that
             // ended one is just replaced by the START below. The abort leaves the running break's
