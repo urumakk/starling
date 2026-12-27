@@ -194,15 +194,11 @@ impl LootListAccess for LootStacks {
     }
 
     fn get(&self, index: usize) -> Option<&dyn LootStackAccess> {
-        self.0
-            .as_slice()
-            .get(index)
-            .map(|stack| stack as &dyn LootStackAccess)
+        self.0.get(index).map(|stack| stack as &dyn LootStackAccess)
     }
 
     fn get_mut(&mut self, index: usize) -> Option<&mut dyn LootStackEditAccess> {
         self.0
-            .as_mut_slice()
             .get_mut(index)
             .map(|stack| stack as &mut dyn LootStackEditAccess)
     }
@@ -244,12 +240,12 @@ impl LootListAccess for LootStacks {
         if a >= self.len() || b >= self.len() {
             return false;
         }
-        self.0.as_mut_slice().swap(a, b);
+        self.0.swap(a, b);
         true
     }
 
     fn reverse(&mut self) {
-        self.0.as_mut_slice().reverse();
+        self.0.reverse();
     }
 
     fn reorder(&mut self, from: usize, to: usize) -> bool {

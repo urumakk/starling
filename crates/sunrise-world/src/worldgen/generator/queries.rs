@@ -79,6 +79,20 @@ pub fn spiral_around(radius: i32) -> impl Iterator<Item = [i32; 2]> {
     })
 }
 
+/// Counters from one FEATURES pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DecorateStats {
+    /// Placed-feature roots executed (including those that placed nothing).
+    pub placed: usize,
+    /// Roots skipped because their algorithm or bindings are not implemented.
+    pub unsupported: usize,
+    /// Roots that started but failed on an unavailable world query or error.
+    /// Their partial writes are kept, as each root reseeds its own random.
+    pub failed: usize,
+    /// Identifiers of skipped or failed roots, for diagnostics.
+    pub skipped: BTreeSet<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::spiral_around;
@@ -92,18 +106,4 @@ mod tests {
             vec![[0, 0], [1, 0], [1, 1], [0, 1], [-1, 1]]
         );
     }
-}
-
-/// Counters from one FEATURES pass.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DecorateStats {
-    /// Placed-feature roots executed (including those that placed nothing).
-    pub placed: usize,
-    /// Roots skipped because their algorithm or bindings are not implemented.
-    pub unsupported: usize,
-    /// Roots that started but failed on an unavailable world query or error.
-    /// Their partial writes are kept, as each root reseeds its own random.
-    pub failed: usize,
-    /// Identifiers of skipped or failed roots, for diagnostics.
-    pub skipped: BTreeSet<String>,
 }

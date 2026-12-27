@@ -229,14 +229,10 @@ impl LootListAccess for Vec<TestStack> {
         Vec::len(self)
     }
     fn get(&self, index: usize) -> Option<&dyn LootStackAccess> {
-        self.as_slice()
-            .get(index)
-            .map(|stack| stack as &dyn LootStackAccess)
+        <[TestStack]>::get(self, index).map(|stack| stack as &dyn LootStackAccess)
     }
     fn get_mut(&mut self, index: usize) -> Option<&mut dyn LootStackEditAccess> {
-        self.as_mut_slice()
-            .get_mut(index)
-            .map(|stack| stack as &mut dyn LootStackEditAccess)
+        <[TestStack]>::get_mut(self, index).map(|stack| stack as &mut dyn LootStackEditAccess)
     }
     fn push_empty(&mut self, item_id: &str) -> &mut dyn LootStackEditAccess {
         self.push(TestStack::new(item_id, 1));
@@ -270,11 +266,11 @@ impl LootListAccess for Vec<TestStack> {
         if a >= self.len() || b >= self.len() {
             return false;
         }
-        self.as_mut_slice().swap(a, b);
+        <[TestStack]>::swap(self, a, b);
         true
     }
     fn reverse(&mut self) {
-        self.as_mut_slice().reverse();
+        <[TestStack]>::reverse(self);
     }
     fn reorder(&mut self, from: usize, to: usize) -> bool {
         if from >= self.len() || to >= self.len() {

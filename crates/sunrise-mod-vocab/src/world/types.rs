@@ -1591,26 +1591,6 @@ impl BlockSoundType {
     }
 }
 
-#[cfg(test)]
-mod block_sound_tests {
-    use super::SoundEventKey;
-
-    #[test]
-    fn event_keys_apply_vanilla_identifier_defaults_without_a_sound_registry() {
-        for (input, expected) in [
-            ("block.stone.step", "minecraft:block.stone.step"),
-            (":block.stone.step", "minecraft:block.stone.step"),
-            ("test:missing/path", "test:missing/path"),
-            ("", "minecraft:"),
-        ] {
-            assert_eq!(SoundEventKey::parse(input).unwrap().as_str(), expected);
-        }
-        for invalid in ["x:bad path", "Upper:step", "..:step", "x:y:z"] {
-            assert_eq!(SoundEventKey::parse(invalid), None, "{invalid}");
-        }
-    }
-}
-
 /// Why a block's sound type is read (`BlockPart::sound_type`): which of its sounds the game is
 /// about to play.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2293,6 +2273,26 @@ impl From<BlockStateError> for BlockEditError {
         match error {
             BlockStateError::Unavailable => Self::Unavailable,
             error => Self::InvalidState(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod block_sound_tests {
+    use super::SoundEventKey;
+
+    #[test]
+    fn event_keys_apply_vanilla_identifier_defaults_without_a_sound_registry() {
+        for (input, expected) in [
+            ("block.stone.step", "minecraft:block.stone.step"),
+            (":block.stone.step", "minecraft:block.stone.step"),
+            ("test:missing/path", "test:missing/path"),
+            ("", "minecraft:"),
+        ] {
+            assert_eq!(SoundEventKey::parse(input).unwrap().as_str(), expected);
+        }
+        for invalid in ["x:bad path", "Upper:step", "..:step", "x:y:z"] {
+            assert_eq!(SoundEventKey::parse(invalid), None, "{invalid}");
         }
     }
 }

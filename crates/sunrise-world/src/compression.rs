@@ -109,7 +109,7 @@ impl Compression {
                 } else {
                     deflater.zlib(bytes, output);
                 }
-                let encoded = output.as_slice().to_vec();
+                let encoded = output.clone();
                 if output.capacity() > SCRATCH_KEPT {
                     *output = Vec::new();
                 }
