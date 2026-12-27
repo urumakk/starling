@@ -1,6 +1,75 @@
 use super::*;
 
+/// Compare only the nine hotbar slots. Keep the current stack on ties.
+/// A tool that would lose the drops is never a candidate.
+fn best_mining_slot(
+    current: usize,
+    requires_tool: bool,
+    score: impl Fn(usize) -> Option<(f32, bool)>,
+) -> Option<u8> {
+    if current >= 9 {
+        return None;
+    }
+    let usable = |slot| {
+        let (speed, correct) = score(slot)?;
+        (speed.is_finite() && (!requires_tool || correct)).then_some(speed)
+    };
+    let mut best = usable(current).unwrap_or(1.0);
+    let mut selected = None;
+    for slot in 0..9 {
+        if slot != current
+            && let Some(speed) = usable(slot)
+            && speed > best
+        {
+            best = speed;
+            selected = Some(slot as u8);
+        }
+    }
+    selected
+}
+
 impl Game<'_> {
+    /// Select on the local window before START so the integrated server sees
+    /// the same tool for progress, durability and loot. Sneak keeps manual control.
+    fn select_mining_tool(&mut self, state: BlockStateId) {
+        if self.integrated.is_none()
+            || self.is_published()
+            || self.mode_id() != 0
+            || self.creative
+            || self.remote_shift_down()
+            || self.held_mapping(sunrise_client::actions::Action::Sneak)
+        {
+            return;
+        }
+        let items = self.res.items();
+        if items.get("auto_tool_bridge:enabled").is_none() {
+            return;
+        }
+        let facts = self.res.facts().get(state);
+        if facts.hardness <= 0.0 {
+            return;
+        }
+        let slot = best_mining_slot(self.selected, facts.requires_tool, |index| {
+            let stack = self.inventory.get(index)?.as_ref()?;
+            if stack.count == 0 || !items.can_destroy_block(Some(stack), false) {
+                return None;
+            }
+            let max = items.mining_damage_capacity(stack);
+            if index != self.selected && max > 0 && max.saturating_sub(stack.damage) <= 1 {
+                return None;
+            }
+            Some((
+                items.mining_speed(Some(stack), &facts.name),
+                !facts.requires_tool || items.correct_for_drops(Some(stack), &facts.name),
+            ))
+        });
+        if let Some(slot) = slot
+            && self.select_hotbar_slot(slot).is_ok()
+        {
+            self.remote_send_carried();
+        }
+    }
+
     /// `Consumable.onConsumeTick` for another player using a consumable: the
     /// crumbs at their mouth every 4 ticks once 21.875% of its use has passed
     /// (`shouldEmitParticlesAndSounds`; the sounds come from the server).
@@ -117,6 +186,9 @@ impl Game<'_> {
         let running = self.remote.as_ref().is_some_and(|r| r.is_destroying);
         if start && same && running {
             return true;
+        }
+        if !same || start {
+            self.select_mining_tool(state);
         }
         // The server's own getDestroyProgress: under water, off the ground,
         // with haste, fatigue and efficiency, so the client stops digging
@@ -720,5 +792,31 @@ impl Game<'_> {
         }
         self.remote_menu_ops(&[(Some(internal), i32::from(right), input)]);
         true
+    }
+}
+
+#[cfg(test)]
+mod auto_tool_tests {
+    use super::best_mining_slot;
+
+    #[test]
+    fn pick_the_fastest_legal_tool_without_leaving_the_hotbar() {
+        let mut slots = [None; 10];
+        slots[1] = Some((12.0, false));
+        slots[4] = Some((6.0, true));
+        slots[7] = Some((8.0, true));
+        slots[8] = Some((8.0, true));
+        slots[9] = Some((100.0, true));
+        assert_eq!(best_mining_slot(1, true, |i| slots[i]), Some(7));
+        assert_eq!(best_mining_slot(8, true, |i| slots[i]), None);
+        assert_eq!(best_mining_slot(4, false, |i| slots[i]), Some(1));
+    }
+
+    #[test]
+    fn leave_unhelpful_or_invalid_choices_alone() {
+        assert_eq!(best_mining_slot(2, true, |_| Some((12.0, false))), None);
+        assert_eq!(best_mining_slot(2, false, |_| Some((1.0, true))), None);
+        assert_eq!(best_mining_slot(9, true, |_| panic!()), None);
+        assert_eq!(best_mining_slot(2, false, |_| Some((f32::NAN, true))), None);
     }
 }

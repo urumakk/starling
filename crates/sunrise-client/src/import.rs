@@ -329,9 +329,9 @@ fn recipe_path(path: &str) -> bool {
         && path.split('/').all(|part| {
             !part.is_empty()
                 && !part.ends_with('.')
-                && part.bytes().all(|c| {
-                    c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(&c)
-                })
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(&c))
         })
 }
 
@@ -382,7 +382,9 @@ fn convert_legacy_recipe(bytes: &[u8]) -> Option<Vec<u8>> {
                 }
             }
             "ingredient" if cooking => (),
-            "experience" if cooking && v.as_f64().is_some_and(|x| (0.0..=1000.0).contains(&x)) => (),
+            "experience" if cooking && v.as_f64().is_some_and(|x| (0.0..=1000.0).contains(&x)) => {
+                ()
+            }
             "cookingtime" if cooking && v.as_u64().is_some_and(|t| (1..=72000).contains(&t)) => (),
             "pattern" | "key" if shaped => (),
             "ingredients" if !cooking && !shaped => (),
@@ -435,9 +437,9 @@ fn convert_legacy_recipe(bytes: &[u8]) -> Option<Vec<u8>> {
         let fields = result.as_object_mut()?;
         let item = fields.remove("item")?;
         if !valid(item.as_str()?)
-            || fields.iter().any(|(k, v)| {
-                k != "count" || !v.as_u64().is_some_and(|n| (1..=64).contains(&n))
-            })
+            || fields
+                .iter()
+                .any(|(k, v)| k != "count" || !v.as_u64().is_some_and(|n| (1..=64).contains(&n)))
         {
             return None;
         }
@@ -456,11 +458,11 @@ fn local_preset<R: io::Read + io::Seek>(
 ) -> Option<(&'static str, &'static str, &'static str)> {
     use std::io::Read;
 
-    let (release, group, class, bridge, title, detail) = match id {
+    let (release, group, expected, bridge, title, detail) = match id {
         "hotbarautofill" => (
             "1.3.3",
             "client",
-            "com.draconicvelum.hotbarautofill.HotbarAutoFillMod",
+            Some("com.draconicvelum.hotbarautofill.HotbarAutoFillMod"),
             "hotbar_fill_bridge",
             "Hotbar Auto Fill (local subset)",
             "Refill the last used item from the main inventory after an instant use.",
@@ -468,10 +470,35 @@ fn local_preset<R: io::Read + io::Seek>(
         "veinminer" => (
             "2.14.1",
             "main",
-            "de.miraculixx.veinminer.Veinminer",
+            Some("de.miraculixx.veinminer.Veinminer"),
             "vein_miner_bridge",
             "VeinMiner (local subset)",
             "Sneak with a suitable pickaxe to mine up to 16 connected identical ores.",
+        ),
+        "harvest_with_ease" => (
+            "9.4.0",
+            "main",
+            Some("it.crystalnest.harvest_with_ease.ModLoader"),
+            "harvest_ease_bridge",
+            "Harvest with ease (local subset)",
+            "Use empty hands on ripe wheat, carrots, potatoes, beetroots or nether wart.",
+        ),
+        // These two presets allow a relocated entrypoint matching the mod family.
+        "stimber" | "timber" => (
+            "2.1.0",
+            "main",
+            None,
+            "timber_bridge",
+            "Timber (local subset)",
+            "Sneak with an axe. Cuts straight trunks under natural leaves, up to 16 logs.",
+        ),
+        "simpleautotool" | "simple_autotool" | "simple_auto_tool" | "simple-auto-tool" => (
+            "1.1.0",
+            "client",
+            None,
+            "auto_tool_bridge",
+            "Simple AutoTool (local subset)",
+            "Select a suitable hotbar tool when mining. Sneak to keep manual control.",
         ),
         _ => return None,
     };
@@ -479,14 +506,46 @@ fn local_preset<R: io::Read + io::Seek>(
     if !suffix.is_empty() && !suffix.starts_with(['+', '-']) {
         return None;
     }
-    let entries = meta["entrypoints"][group].as_array()?;
-    if entries.len() != 1 || entries[0].as_str()? != class {
+    let entrypoints = &meta["entrypoints"];
+    let entries = entrypoints[group].as_array().or_else(|| {
+        (bridge == "auto_tool_bridge" && entrypoints[group].is_null())
+            .then(|| entrypoints["main"].as_array())
+            .flatten()
+    })?;
+    let [entry] = entries.as_slice() else {
         return None;
+    };
+    let class = entry.as_str().or_else(|| entry["value"].as_str())?;
+    if class.len() > 256
+        || !class.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+        })
+    {
+        return None;
+    }
+    if let Some(expected) = expected {
+        if class != expected {
+            return None;
+        }
+    } else {
+        let family = if bridge == "timber_bridge" {
+            "timber"
+        } else {
+            "autotool"
+        };
+        if !class.to_ascii_lowercase().replace('_', "").contains(family) {
+            return None;
+        }
     }
     let path = format!("{}.class", class.replace('.', "/"));
     let mut header = [0u8; 8];
     archive.by_name(&path).ok()?.read_exact(&mut header).ok()?;
-    header.starts_with(&[0xca, 0xfe, 0xba, 0xbe]).then_some((bridge, title, detail))
+    header
+        .starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+        .then_some((bridge, title, detail))
 }
 
 /// Stage original Fabric resources for Sunrise. Never invoke a JVM or enable a mod.
@@ -1265,7 +1324,9 @@ mod tests {
         );
         let added = install(&jar, "demo.jar", &places).unwrap();
         assert!(
-            added.message.contains("Legacy recipes: 1 converted, 1 skipped")
+            added
+                .message
+                .contains("Legacy recipes: 1 converted, 1 skipped")
         );
         let path = added.path.unwrap();
         let package = sunrise_mod_package::Package::read(&path).unwrap();
@@ -1300,6 +1361,27 @@ mod tests {
                 "de.miraculixx.veinminer.Veinminer",
                 "vein_miner_bridge",
             ),
+            (
+                "harvest_with_ease",
+                "9.4.0",
+                "main",
+                "it.crystalnest.harvest_with_ease.ModLoader",
+                "harvest_ease_bridge",
+            ),
+            (
+                "stimber",
+                "2.1.0+26.3",
+                "main",
+                "stimber.mycf.TimberServer",
+                "timber_bridge",
+            ),
+            (
+                "simpleautotool",
+                "1.1.0+mc26.3",
+                "client",
+                "example.SimpleAutoToolClient",
+                "auto_tool_bridge",
+            ),
         ] {
             let dir = scratch(bridge);
             let jar = dir.join("mod.jar");
@@ -1323,6 +1405,10 @@ mod tests {
             let mut original = zip::ZipArchive::new(File::open(&jar).unwrap()).unwrap();
             assert!(local_preset(&mut original, &meta, id, "1.3.30").is_none());
             assert!(local_preset(&mut original, &serde_json::Value::Null, id, version).is_none());
+            let mut other = meta.clone();
+            other["entrypoints"][group] = serde_json::json!(["example.Unrelated"]);
+            assert!(local_preset(&mut original, &other, id, version).is_none());
+            assert!(local_preset(&mut original, &meta, "unknown", version).is_none());
             let result = install(&jar, "mod.jar", &places).unwrap();
             assert!(result.message.contains("local subset"));
             let path = result.path.unwrap();
@@ -1332,7 +1418,12 @@ mod tests {
                 sunrise_mod_package::content::Content::read(&path, &package.manifest).unwrap();
             assert_eq!(content.items.len(), 1);
             assert_eq!(content.items[0].id, format!("{bridge}:enabled"));
-            assert_eq!(zip::ZipArchive::new(File::open(path).unwrap()).unwrap().len(), 3);
+            assert_eq!(
+                zip::ZipArchive::new(File::open(path).unwrap())
+                    .unwrap()
+                    .len(),
+                3
+            );
             drop(original);
             fs::remove_dir_all(dir).unwrap();
         }

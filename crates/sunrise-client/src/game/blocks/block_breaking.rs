@@ -51,6 +51,53 @@ fn visit_vein<E>(
     Ok(())
 }
 
+/// Only straight trunks capped by matching, non-persistent leaves qualify.
+/// No lateral search through beams, adjacent trees, or a player's house.
+fn trunk_height(log: &str, mut inspect: impl FnMut(i32) -> Option<(String, bool)>) -> Option<i32> {
+    let wood = log.strip_prefix("minecraft:")?.strip_suffix("_log")?;
+    if !matches!(
+        wood,
+        "oak"
+            | "dark_oak"
+            | "pale_oak"
+            | "birch"
+            | "spruce"
+            | "acacia"
+            | "mangrove"
+            | "cherry"
+            | "jungle"
+    ) {
+        return None;
+    }
+    let leaves = format!("minecraft:{wood}_leaves");
+    for offset in 0..=16 {
+        let (block, valid) = inspect(offset)?;
+        if !valid {
+            return None;
+        }
+        if block != log {
+            return (offset >= 2 && block == leaves).then_some(offset);
+        }
+    }
+    None
+}
+
+fn fell_column<E>(
+    [x, y, z]: [i32; 3],
+    height: i32,
+    mut mine: impl FnMut([i32; 3]) -> std::result::Result<bool, E>,
+) -> std::result::Result<(), E> {
+    for offset in 1..height {
+        let Some(next) = y.checked_add(offset) else {
+            break;
+        };
+        if !mine([x, next, z])? {
+            break;
+        }
+    }
+    Ok(())
+}
+
 impl Game<'_> {
     /// `ItemStack.mineBlock` for the held stack once a survival player has
     /// mined the block `name`: an item with a `tool` component counts as used
@@ -80,43 +127,65 @@ impl Game<'_> {
     }
 
     pub(super) fn break_block(&mut self, pos: [i32; 3]) -> Result<()> {
-        if self.remote.is_some()
-            || self.lan.is_some()
-            || self.lan_acting.is_some()
-            || self.creative
-            || self.mode_id() != 0
+        if !self.local_survival_turn()
             || !self.active_player_breaks.is_empty()
             || !self.held_mapping(Mapping::Sneak)
-            || self.res.items().get("vein_miner_bridge:enabled").is_none()
             || self.world.carrier_fences.locks_cell(&pos)
         {
             return self.carrier_break_block(pos);
         }
         let [x, y, z] = pos;
-        let state = self.world.block(x, y, z);
-        let ore = self.res.facts().get(state).name.clone();
         let slot = self.selected;
         let Some(tool) = self.inventory[slot].as_ref() else {
             return self.carrier_break_block(pos);
         };
-        if !vein_ore(&ore)
-            || !tool.item.ends_with("_pickaxe")
-            || !self.res.items().correct_for_drops(Some(tool), &ore)
+        let items = self.res.items();
+        let vein =
+            tool.item.ends_with("_pickaxe") && items.get("vein_miner_bridge:enabled").is_some();
+        let timber = tool.item.ends_with("_axe") && items.get("timber_bridge:enabled").is_some();
+        if !vein && !timber {
+            return self.carrier_break_block(pos);
+        }
+        let state = self.world.block(x, y, z);
+        let name = self.res.facts().get(state).name.clone();
+        let height = if timber {
+            trunk_height(&name, |offset| {
+                let y = y.checked_add(offset)?;
+                if !self.world.is_loaded_at(x, y, z) {
+                    return None;
+                }
+                let block = self.pack.assets.registry.state(self.world.block(x, y, z))?;
+                let (property, expected) = if block.name == &*name {
+                    ("axis", "y")
+                } else {
+                    ("persistent", "false")
+                };
+                let valid = block
+                    .properties
+                    .get(property)
+                    .is_some_and(|v| v == expected);
+                Some((block.name.clone(), valid))
+            })
+        } else {
+            None
+        };
+        if height.is_none()
+            && !(vein && vein_ore(&name) && items.correct_for_drops(Some(tool), &name))
         {
             return self.carrier_break_block(pos);
         }
-        let pick = tool.item.clone();
+        let tool_id = tool.item.clone();
         let dim = self.dim;
         if !self.player_break_block(pos, None)? {
             return Ok(());
         }
-        visit_vein(pos, |next| {
+        let mine = |next: [i32; 3]| {
             let [x, y, z] = next;
             if self.dim != dim
                 || self.selected != slot
-                || self.mode_id() != 0
-                || self.creative
+                || !self.local_survival_turn()
                 || !self.world.is_loaded_at(x, y, z)
+                || !self.border.contains(f64::from(x), f64::from(z))
                 || self.world.carrier_fences.locks_cell(&next)
             {
                 return Ok(false);
@@ -124,15 +193,22 @@ impl Game<'_> {
             let Some(tool) = self.inventory[slot].as_ref() else {
                 return Ok(false);
             };
-            if tool.item != pick
-                || !self.res.items().correct_for_drops(Some(tool), &ore)
-                || self.res.facts().get(self.world.block(x, y, z)).name != ore
+            let current = self.world.block(x, y, z);
+            if tool.item != tool_id
+                || tool.count == 0
+                || (vein && !self.res.items().correct_for_drops(Some(tool), &name))
+                || self.res.facts().get(current).name != name
+                || (timber && current != state)
             {
                 return Ok(false);
             }
-            // Keep player checks, loot, experience, enchantments and tool wear.
+            // Preserve the normal player checks, loot, experience and per-block wear.
             self.player_break_block(next, None)
-        })
+        };
+        match height {
+            Some(n) => fell_column(pos, n, mine),
+            None => visit_vein(pos, mine),
+        }
     }
 
     /// `ServerPlayerGameMode.destroyBlock`: whether the block was removed. Collects this
@@ -233,6 +309,45 @@ impl Game<'_> {
 #[cfg(test)]
 mod vein_tests {
     use super::*;
+
+    #[test]
+    fn timber_needs_a_vertical_trunk_and_matching_natural_crown() {
+        let tree = |logs: i32, crown: &str, valid: bool| {
+            trunk_height("minecraft:oak_log", |i| {
+                if i < logs {
+                    Some(("minecraft:oak_log".to_owned(), true))
+                } else {
+                    Some((crown.to_owned(), valid))
+                }
+            })
+        };
+        assert_eq!(tree(5, "minecraft:oak_leaves", true), Some(5));
+        assert_eq!(tree(16, "minecraft:oak_leaves", true), Some(16));
+        assert_eq!(tree(17, "minecraft:oak_leaves", true), None);
+        assert_eq!(tree(1, "minecraft:oak_leaves", true), None);
+        assert_eq!(tree(4, "minecraft:oak_leaves", false), None);
+        assert_eq!(tree(4, "minecraft:birch_leaves", true), None);
+        assert_eq!(tree(4, "minecraft:air", true), None);
+        assert_eq!(trunk_height("minecraft:stripped_oak_log", |_| None), None);
+        assert_eq!(
+            trunk_height("minecraft:oak_log", |_| Some((
+                "minecraft:oak_log".into(),
+                false
+            ))),
+            None
+        );
+    }
+
+    #[test]
+    fn timber_stops_at_a_refusal_and_never_moves_sideways() {
+        let mut tried = Vec::new();
+        fell_column([2, 65, 4], 12, |pos| {
+            tried.push(pos);
+            Ok::<_, ()>(pos[1] < 67)
+        })
+        .unwrap();
+        assert_eq!(tried, [[2, 66, 4], [2, 67, 4]]);
+    }
 
     #[test]
     fn only_vanilla_ores() {

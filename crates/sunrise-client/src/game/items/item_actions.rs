@@ -19,7 +19,26 @@ fn refill_after_use(inventory: &mut [Option<ItemStack>], slot: usize, before: &I
     }
 }
 
+/// Singleplayer packets run as a guest turn on the integrated server. Only
+/// the owner's real turn may use presets while the world is private.
+fn private_owner(owner: Option<u128>, actor: Option<u128>, published: bool, fake: bool) -> bool {
+    !published && !fake && owner.is_some() && owner == actor
+}
+
 impl Game<'_> {
+    pub(super) fn local_survival_turn(&self) -> bool {
+        self.remote.is_none()
+            && !self.creative
+            && self.mode_id() == 0
+            && self.lan_acting.is_some()
+            && private_owner(
+                self.serving.as_ref().map(|server| server.owner),
+                self.lan_acting_uuid,
+                self.published_port().is_some(),
+                self.lan_acting_fake,
+            )
+    }
+
     /// The hand whose use ended the click, if any.
     pub(super) fn use_item(&mut self) -> Result<Option<Hand>> {
         self.with_player_actor(|game| game.use_item_as_player())
@@ -88,14 +107,7 @@ impl Game<'_> {
                 return Ok(Some(hand));
             }
             let slot = self.selected;
-            let refill = if hand == Hand::Main
-                && guest.is_none()
-                && self.remote.is_none()
-                && self.lan.is_none()
-                && self.lan_acting.is_none()
-                && self.mode_id() == 0
-                && !self.creative
-            {
+            let refill = if hand == Hand::Main && self.local_survival_turn() {
                 self.inventory[slot]
                     .as_ref()
                     .filter(|stack| {
@@ -265,6 +277,17 @@ impl Game<'_> {
 #[cfg(test)]
 mod refill_tests {
     use super::*;
+
+    #[test]
+    fn only_the_private_integrated_owner_can_apply_presets() {
+        assert!(private_owner(Some(7), Some(7), false, false));
+        assert!(!private_owner(Some(7), Some(8), false, false));
+        assert!(!private_owner(Some(7), Some(7), true, false));
+        assert!(!private_owner(Some(7), Some(7), false, true));
+        assert!(!private_owner(None, Some(7), false, false));
+        assert!(!private_owner(None, None, false, false));
+        assert!(!private_owner(Some(7), None, false, false));
+    }
 
     #[test]
     fn refill_moves_one_whole_matching_stack() {
