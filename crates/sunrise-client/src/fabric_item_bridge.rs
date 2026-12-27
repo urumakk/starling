@@ -1,4 +1,5 @@
 //! Bounded, opt-in recognition of straight-line Fabric item registrations across a closed set of mod classes.
+//! Supports explicit Identifier.parse("namespace:path") and signed iinc on integer locals.
 //! No JVM, reflection, native code, or arbitrary method execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
@@ -415,6 +416,7 @@ impl<'classes, 'code> Vm<'classes, 'code> {
             self.budget = self.budget.checked_sub(1).ok_or("instruction budget")?;
             let op = r.u8()?;
             match op {
+                0x00 => (), // nop
                 0x02..=0x08 => s.push(Value::Int(op as i32 - 3)),
                 0x10 => s.push(Value::Int(r.u8()? as i8 as i32)),
                 0x11 => s.push(Value::Int(r.u16()? as i16 as i32)),
@@ -490,6 +492,14 @@ impl<'classes, 'code> Vm<'classes, 'code> {
                         0x82 => a ^ b,
                         _ => unreachable!(),
                     }));
+                }
+                0x84 => {
+                    let index = usize::from(r.u8()?);
+                    let delta = i32::from(r.u8()? as i8);
+                    let Some(Some(Value::Int(value))) = local.get_mut(index) else {
+                        return Err("expected initialized int local");
+                    };
+                    *value = value.wrapping_add(delta);
                 }
                 0xb2 => match p.member(r.u16()?, 9)? {
                     (REGISTRIES, "ITEM", "Lnet/minecraft/resources/ResourceKey;") => {
@@ -610,6 +620,20 @@ impl<'classes, 'code> Vm<'classes, 'code> {
                                 return Err("foreign or invalid item path");
                             }
                             s.push(Value::Id(path));
+                        }
+                        (
+                            ID,
+                            "parse",
+                            "(Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",
+                        ) => {
+                            let Value::Text(id) = pop(&mut s)? else {
+                                return Err("expected identifier");
+                            };
+                            let (ns, path) = id.split_once(':').ok_or("missing namespace")?;
+                            if ns.is_empty() || ns != self.namespace || !path_ok(path) {
+                                return Err("foreign or invalid item path");
+                            }
+                            s.push(Value::Id(path.into()));
                         }
                         (
                             KEY,
@@ -1255,6 +1279,86 @@ mod tests {
             assert!(translate(data, "bridgeprobe/Probe", "jar_probe").is_err());
         }
     }
+    #[test]
+    fn qualified_identifiers() {
+        // Adapt both registrations in the javac fixture without shifting code offsets.
+        let evaluate = |id: &str| {
+            let mut bytes = PROBE_CLASS.to_vec();
+            for (old, new) in [
+                ("fromNamespaceAndPath", "parse"),
+                (
+                    "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",
+                    "(Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",
+                ),
+                ("cobalt_chip", id),
+                ("amber_chip", "jar_probe:amber_chip"),
+            ] {
+                let at = bytes
+                    .windows(old.len())
+                    .position(|w| w == old.as_bytes())
+                    .unwrap();
+                bytes[at - 2..at].copy_from_slice(&(new.len() as u16).to_be_bytes());
+                bytes.splice(at..at + old.len(), new.bytes());
+            }
+            for path in [15, 56] {
+                let at = bytes
+                    .windows(7)
+                    .position(|w| w == [18, 13, 18, path, 184, 0, 17])
+                    .unwrap();
+                bytes[at..at + 2].fill(0); // nop out the separate namespace argument
+            }
+            translate(&bytes, "bridgeprobe/Probe", "jar_probe")
+        };
+        assert_eq!(
+            evaluate("jar_probe:cobalt_chip"),
+            translate(PROBE_CLASS, "bridgeprobe/Probe", "jar_probe")
+        );
+        assert_eq!(
+            evaluate("jar_probe:parts/cobalt").unwrap()[0].path,
+            "parts/cobalt"
+        );
+        for id in [
+            "cobalt",
+            ":cobalt",
+            "foreign:cobalt",
+            "jar_probe:",
+            "jar_probe:../x",
+            "jar_probe:a:b",
+            "jar_probe:Upper",
+            "jar_probe:amber_chip",
+        ] {
+            assert!(evaluate(id).is_err(), "{id}");
+        }
+    }
+
+    #[test]
+    fn local_increments() {
+        let at = PROBE_CLASS
+            .windows(4)
+            .position(|w| w == [28, 6, 104, 182])
+            .unwrap();
+        let evaluate = |index, delta: i8| {
+            let mut bytes = PROBE_CLASS.to_vec();
+            // Replace iload_2, iconst_3, imul with iinc, iload_2.
+            bytes.splice(at..at + 3, [0x84, index, delta as u8, 28]);
+            let header = bytes
+                .windows(9)
+                .position(|w| w == [102, 0, 7, 0, 4, 0, 0, 0, 90])
+                .unwrap();
+            bytes[header] += 1;
+            bytes[header + 8] += 1;
+            translate(&bytes, "bridgeprobe/Probe", "jar_probe").map(|items| items[0].stack)
+        };
+        assert_eq!(evaluate(2, -6), Ok(1));
+        assert_eq!(evaluate(2, 92), Ok(99));
+        for delta in [-7, 93] {
+            assert_eq!(evaluate(2, delta), Err("stack size out of range"));
+        }
+        for index in [0, 1, 3, 4, 255] {
+            assert_eq!(evaluate(index, 1), Err("expected initialized int local"));
+        }
+    }
+
     #[test]
     fn integer_stack_expressions() {
         // Replace the fixture's iload_2, iconst_3, imul without changing code length.
