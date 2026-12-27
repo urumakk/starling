@@ -3,6 +3,22 @@
 //! or an emptied bucket.
 use super::*;
 
+/// A successful main-hand use exhausted the selected stack. Move a whole stack,
+/// never merge counts or take from another hotbar slot, equipment or the cursor.
+fn refill_after_use(inventory: &mut [Option<ItemStack>], slot: usize, before: &ItemStack) {
+    if slot >= 9 || before.count != 1 || !matches!(inventory.get(slot), Some(None)) {
+        return;
+    }
+    let source = (9..inventory.len().min(36)).find(|&index| {
+        inventory[index]
+            .as_ref()
+            .is_some_and(|s| s.count > 0 && s.same_item_same_components(before))
+    });
+    if let Some(source) = source {
+        inventory.swap(slot, source);
+    }
+}
+
 impl Game<'_> {
     /// The hand whose use ended the click, if any.
     pub(super) fn use_item(&mut self) -> Result<Option<Hand>> {
@@ -71,7 +87,33 @@ impl Game<'_> {
             if entity && hand == Hand::Off && self.with_hand(hand, |g| g.interact_entity(None))? {
                 return Ok(Some(hand));
             }
+            let slot = self.selected;
+            let refill = if hand == Hand::Main
+                && guest.is_none()
+                && self.remote.is_none()
+                && self.lan.is_none()
+                && self.lan_acting.is_none()
+                && self.mode_id() == 0
+                && !self.creative
+            {
+                self.inventory[slot]
+                    .as_ref()
+                    .filter(|stack| {
+                        stack.count == 1
+                            && self.res.items().get("hotbar_fill_bridge:enabled").is_some()
+                    })
+                    .cloned()
+            } else {
+                None
+            };
             if self.with_hand(hand, |game| game.use_hand(block_hit.as_ref()))? {
+                if let Some(before) = refill
+                    && slot == self.selected
+                    && !self.use_failed
+                    && self.screen == Screen::Playing
+                {
+                    refill_after_use(&mut self.inventory, slot, &before);
+                }
                 return Ok(Some(hand));
             }
         }
@@ -217,5 +259,59 @@ impl Game<'_> {
                 .filter(|c| self.anchor_works() && c.dim == self.dim)
                 .map(|c| BlockPos::new(c.pos[0], c.pos[1], c.pos[2])),
         }
+    }
+}
+
+#[cfg(test)]
+mod refill_tests {
+    use super::*;
+
+    #[test]
+    fn refill_moves_one_whole_matching_stack() {
+        let mut slots = vec![None; 41];
+        let before = ItemStack::new("minecraft:stone", 1);
+        let mut different = before.clone();
+        different.damage = 1;
+        slots[2] = Some(before.clone());
+        slots[9] = Some(different);
+        slots[10] = Some(ItemStack::new("minecraft:dirt", 12));
+        slots[35] = Some(ItemStack::new("minecraft:stone", 1024));
+        let mut expected = slots.clone();
+        expected.swap(35, 1);
+        refill_after_use(&mut slots, 1, &before);
+        assert_eq!(slots, expected);
+        refill_after_use(&mut slots, 1, &before);
+        assert_eq!(slots, expected);
+    }
+
+    #[test]
+    fn refill_never_substitutes_another_potion() {
+        let mut slots = vec![None; 36];
+        let wanted = ItemStack::new("minecraft:potion", 1).with_potion("minecraft:healing");
+        let other = ItemStack::new("minecraft:potion", 1).with_potion("minecraft:poison");
+        slots[9] = Some(other.clone());
+        slots[10] = Some(wanted.clone());
+        refill_after_use(&mut slots, 0, &wanted);
+        assert_eq!(slots[0], Some(wanted));
+        assert_eq!(slots[9], Some(other));
+        assert!(slots[10].is_none());
+    }
+
+    #[test]
+    fn refill_respects_remainders_and_protected_slots() {
+        let before = ItemStack::new("minecraft:stone", 1);
+        let mut slots = vec![None; 41];
+        for index in [0, 8, 36, 40] {
+            slots[index] = Some(before.clone());
+        }
+        let expected = slots.clone();
+        refill_after_use(&mut slots, 1, &before);
+        assert_eq!(slots, expected);
+        slots[1] = Some(ItemStack::new("minecraft:bucket", 1));
+        slots[9] = Some(before.clone());
+        let expected = slots.clone();
+        refill_after_use(&mut slots, 1, &before);
+        refill_after_use(&mut slots, 10, &before);
+        assert_eq!(slots, expected);
     }
 }

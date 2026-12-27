@@ -446,6 +446,49 @@ fn convert_legacy_recipe(bytes: &[u8]) -> Option<Vec<u8>> {
     serde_json::to_vec(&value).ok()
 }
 
+/// Identify a local behavior preset, not the publisher or the authenticity of the JAR.
+/// Only built-in behavior is enabled. No classes, assets or data from these JARs run.
+fn local_preset<R: io::Read + io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    meta: &serde_json::Value,
+    id: &str,
+    version: &str,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    use std::io::Read;
+
+    let (release, group, class, bridge, title, detail) = match id {
+        "hotbarautofill" => (
+            "1.3.3",
+            "client",
+            "com.draconicvelum.hotbarautofill.HotbarAutoFillMod",
+            "hotbar_fill_bridge",
+            "Hotbar Auto Fill (local subset)",
+            "Refill the last used item from the main inventory after an instant use.",
+        ),
+        "veinminer" => (
+            "2.14.1",
+            "main",
+            "de.miraculixx.veinminer.Veinminer",
+            "vein_miner_bridge",
+            "VeinMiner (local subset)",
+            "Sneak with a suitable pickaxe to mine up to 16 connected identical ores.",
+        ),
+        _ => return None,
+    };
+    let suffix = version.strip_prefix(release)?;
+    if !suffix.is_empty() && !suffix.starts_with(['+', '-']) {
+        return None;
+    }
+    let entries = meta["entrypoints"][group].as_array()?;
+    if entries.len() != 1 || entries[0].as_str()? != class {
+        return None;
+    }
+    let path = format!("{}.class", class.replace('.', "/"));
+    let mut header = [0u8; 8];
+    archive.by_name(&path).ok()?.read_exact(&mut header).ok()?;
+    header.starts_with(&[0xca, 0xfe, 0xba, 0xbe]).then_some((bridge, title, detail))
+}
+
 /// Stage original Fabric resources for Sunrise. Never invoke a JVM or enable a mod.
 fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
     use sha2::{Digest, Sha256, Sha512};
@@ -473,6 +516,7 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
         .file_names()
         .filter_map(|n| n.ok().map(|n| n.into_owned()))
         .collect::<Vec<_>>();
+    let preset = local_preset(&mut archive, &meta, id, version);
     let code_summary = fabric_code_summary(&meta, &names);
     let mut total = 0u64;
     let mut resources = 0usize;
@@ -493,7 +537,7 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
             return Err(io::Error::other("Duplicate JAR entry"));
         }
         if !entry.is_dir() && (name.starts_with("assets/") || name.starts_with("data/")) {
-            if name.split('/').count() < 3
+            if (preset.is_none() && name.split('/').count() < 3)
                 || name.contains(['\\', ':'])
                 || name
                     .split('/')
@@ -551,7 +595,7 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
         && version == "2.1.1"
         && fingerprint
             == "dae44e5c41e8f50342da068a8ff913761012ad0bbfaf9994a8c9dcd15f6feebeef9ae10a6d8274f94eb32e56777656d546fc3d5d9d2e86d4f9fe433ca114f1e0";
-    if resources == 0 && !stackable && translation.is_err() {
+    if resources == 0 && preset.is_none() && !stackable && translation.is_err() {
         return Err(io::Error::other(format!(
             "{id}: no assets/data; {code_summary}. Java and Mixins need a port."
         )));
@@ -568,6 +612,8 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
     );
     let bridge = if stackable {
         "stackable_bridge".to_owned()
+    } else if let Some((key, _, _)) = preset {
+        key.to_owned()
     } else {
         bridge
     };
@@ -596,9 +642,22 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
     writer
         .start_file("sunrise-mod.toml", zip::write::SimpleFileOptions::default())
         .map_err(io::Error::other)?;
-    if stackable {
-        writer.write_all(
-            br#"id = "stackable_bridge"
+    if stackable || preset.is_some() {
+        let marker = if let Some((_, title, detail)) = preset {
+            writeln!(
+                writer,
+                r#"id = "{bridge}"
+name = "{title}"
+version = "0.1.0"
+description = "Local survival only. {detail} No Java or original settings."
+side = "both"
+api = "0.2"
+capabilities = ["registries"]"#
+            )?;
+            "enabled"
+        } else {
+            writer.write_all(
+                br#"id = "stackable_bridge"
 name = "Stackable Bridge 1024"
 version = "0.3.0"
 description = "Experimental local stacks. Test on a new world. No Java execution."
@@ -606,18 +665,20 @@ side = "both"
 api = "0.2"
 capabilities = ["registries"]
 "#,
-        )?;
+            )?;
+            "stack_rule"
+        };
         // A registry marker follows the world's content selection and never checks disk per tick.
         writer
             .start_file(
-                "data/stackable_bridge/sunrise/item/stack_rule.json",
+                format!("data/{bridge}/sunrise/item/{marker}.json"),
                 zip::write::SimpleFileOptions::default(),
             )
             .map_err(io::Error::other)?;
         writer.write_all(br#"{"template":"minecraft:stick","max_stack_size":1}"#)?;
         writer
             .start_file(
-                "assets/stackable_bridge/items/stack_rule.json",
+                format!("assets/{bridge}/items/{marker}.json"),
                 zip::write::SimpleFileOptions::default(),
             )
             .map_err(io::Error::other)?;
@@ -695,6 +756,8 @@ capabilities = ["registries"]
         kind: Kind::Mod,
         message: if stackable {
             "Stackable Bridge 1024: enable in a new world under Mods & Data Packs".into()
+        } else if let Some((_, title, detail)) = preset {
+            format!("{title}: {detail} Enable in Mods & Data Packs. Local survival only.")
         } else {
             match &translation {
                 Ok(items) => format!(
@@ -1218,6 +1281,61 @@ mod tests {
         assert!(json.contains("minecraft:leather"));
         drop(zip);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn local_presets_are_opt_in_and_exclude_jar_payloads() {
+        for (id, version, group, class, bridge) in [
+            (
+                "hotbarautofill",
+                "1.3.3",
+                "client",
+                "com.draconicvelum.hotbarautofill.HotbarAutoFillMod",
+                "hotbar_fill_bridge",
+            ),
+            (
+                "veinminer",
+                "2.14.1+26.3",
+                "main",
+                "de.miraculixx.veinminer.Veinminer",
+                "vein_miner_bridge",
+            ),
+        ] {
+            let dir = scratch(bridge);
+            let jar = dir.join("mod.jar");
+            let places = Places {
+                game: dir.clone(),
+                resources: dir.join("resources"),
+            };
+            let meta = serde_json::json!({
+                "schemaVersion": 1, "id": id, "version": version,
+                "entrypoints": {(group): [class]}
+            });
+            let path = format!("{}.class", class.replace('.', "/"));
+            zip_of(
+                &jar,
+                &[
+                    ("fabric.mod.json", meta.to_string().as_bytes()),
+                    (&path, fabric_item_bridge::PROBE_CLASS),
+                    ("assets/standalone.png", b"icon"),
+                ],
+            );
+            let mut original = zip::ZipArchive::new(File::open(&jar).unwrap()).unwrap();
+            assert!(local_preset(&mut original, &meta, id, "1.3.30").is_none());
+            assert!(local_preset(&mut original, &serde_json::Value::Null, id, version).is_none());
+            let result = install(&jar, "mod.jar", &places).unwrap();
+            assert!(result.message.contains("local subset"));
+            let path = result.path.unwrap();
+            let package = sunrise_mod_package::Package::read(&path).unwrap();
+            assert_eq!(package.manifest.id, bridge);
+            let content =
+                sunrise_mod_package::content::Content::read(&path, &package.manifest).unwrap();
+            assert_eq!(content.items.len(), 1);
+            assert_eq!(content.items[0].id, format!("{bridge}:enabled"));
+            assert_eq!(zip::ZipArchive::new(File::open(path).unwrap()).unwrap().len(), 3);
+            drop(original);
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
