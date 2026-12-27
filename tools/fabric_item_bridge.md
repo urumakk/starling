@@ -22,7 +22,8 @@ and a stack size (default 64). The original JAR remains in the verified resource
   Unused classes/helpers, unresolved/inaccessible references, recursion beyond the depth limit,
   uninitialized or reassigned fields and reserved runtime class names are rejected.
 - Named item registry, ResourceKey/Identifier, Item.Properties.setId/stacksTo and plain Item.
-- Integer literals, locals and wrapping addition/subtraction/multiplication.
+- Integer literals, locals and JVM integer arithmetic, shifts and bitwise operations.
+  Division and remainder by zero reject the translation.
 - Item model JSON must exist. Item namespace must be the Fabric manifest ID.
 - No mixins, nested JARs, arbitrary dependencies, other calls, custom item subclasses or branches.
 - All or nothing; unsupported code continues through the preexisting resource-only path.

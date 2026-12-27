@@ -468,7 +468,7 @@ impl<'classes, 'code> Vm<'classes, 'code> {
                     }
                     s.push(v.clone());
                 }
-                0x60 | 0x64 | 0x68 => {
+                0x60 | 0x64 | 0x68 | 0x6c | 0x70 | 0x78 | 0x7a | 0x7c | 0x7e | 0x80 | 0x82 => {
                     let Value::Int(b) = pop(&mut s)? else {
                         return Err("expected int");
                     };
@@ -478,7 +478,17 @@ impl<'classes, 'code> Vm<'classes, 'code> {
                     s.push(Value::Int(match op {
                         0x60 => a.wrapping_add(b),
                         0x64 => a.wrapping_sub(b),
-                        _ => a.wrapping_mul(b),
+                        0x68 => a.wrapping_mul(b),
+                        0x6c | 0x70 if b == 0 => return Err("division by zero"),
+                        0x6c => a.wrapping_div(b),
+                        0x70 => a.wrapping_rem(b),
+                        0x78 => a.wrapping_shl(b as u32),
+                        0x7a => a.wrapping_shr(b as u32),
+                        0x7c => (a as u32).wrapping_shr(b as u32) as i32,
+                        0x7e => a & b,
+                        0x80 => a | b,
+                        0x82 => a ^ b,
+                        _ => unreachable!(),
                     }));
                 }
                 0xb2 => match p.member(r.u16()?, 9)? {
@@ -1245,6 +1255,38 @@ mod tests {
             assert!(translate(data, "bridgeprobe/Probe", "jar_probe").is_err());
         }
     }
+    #[test]
+    fn integer_stack_expressions() {
+        // Replace the fixture's iload_2, iconst_3, imul without changing code length.
+        let at = PROBE_CLASS
+            .windows(4)
+            .position(|w| w == [28, 6, 104, 182])
+            .unwrap();
+        let evaluate = |rhs, op| {
+            let mut bytes = PROBE_CLASS.to_vec();
+            bytes[at + 1] = rhs;
+            bytes[at + 2] = op;
+            translate(&bytes, "bridgeprobe/Probe", "jar_probe").map(|items| items[0].stack)
+        };
+        for (op, expected) in [
+            (0x6c, 2),
+            (0x70, 1),
+            (0x78, 56),
+            (0x7e, 3),
+            (0x80, 7),
+            (0x82, 4),
+        ] {
+            assert_eq!(evaluate(6, op), Ok(expected));
+        }
+        for op in [0x7a, 0x7c] {
+            assert_eq!(evaluate(4, op), Ok(3));
+        }
+        for op in [0x6c, 0x70] {
+            assert_eq!(evaluate(3, op), Err("division by zero"));
+        }
+        assert!(evaluate(8, 0x78).is_err()); // 224 exceeds stacksTo's limit.
+    }
+
     #[test]
     fn translated_fixture_and_negative_cases() {
         // Run the fixture generator first; no proprietary libraries or classes required.
