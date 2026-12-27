@@ -44,7 +44,7 @@ pub(super) fn source_snapshot(
             fields.insert("lock".into(), lock.clone());
         }
     }
-    let mut nbt = block_entity_nbt::canonical(&saved).unwrap_or(saved);
+    let mut nbt = block_entity_nbt::canonical_for_transfer(&saved).unwrap_or(saved);
     // `saveWithFullMetadata` writes no chunk bookkeeping: `keepPacked` is the chunk's.
     if let Tag::Compound(fields) = &mut nbt {
         fields.remove(&"keepPacked".into());

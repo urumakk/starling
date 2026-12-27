@@ -234,12 +234,16 @@ pub fn component(tag: &Tag) -> Option<Tag> {
 /// `ItemStack.CODEC`: `id`, `count` (1..=99, default 1) and a non-empty `components`
 /// patch kept as loaded. None for the empty stack and for invalid stacks.
 pub fn stack(tag: &Tag) -> Option<Tag> {
+    stack_with_limit(tag, 99)
+}
+
+fn stack_with_limit(tag: &Tag, limit: i32) -> Option<Tag> {
     let id = text(tag.get("id"))?;
     if id.is_empty() || id == "minecraft:air" {
         return None;
     }
     let count = int(tag.get("count")).unwrap_or(1);
-    if !(1..=99).contains(&count) {
+    if !(1..=limit).contains(&count) {
         return None;
     }
     let mut out = vec![("id", string(&id)), ("count", Tag::Int(count))];
@@ -424,6 +428,20 @@ pub fn is_known_type(id: &str) -> bool {
 /// without a position.
 pub fn canonical(tag: &Tag) -> Option<Tag> {
     canonical_with_stack(tag, &stack, None).map(Tag::Compound)
+}
+
+/// Local block-to-item transfers use the positive Int counts written by
+/// the save codec. Keep the vanilla codec for other representations.
+pub fn canonical_for_transfer(tag: &Tag) -> Option<Tag> {
+    canonical_with_stack(
+        tag,
+        &|entry| match entry.get("count") {
+            Some(Tag::Int(_)) => stack_with_limit(entry, i32::MAX),
+            _ => stack(entry),
+        },
+        None,
+    )
+    .map(Tag::Compound)
 }
 
 /// Canonical block entity fields with the caller's saved-stack codec.

@@ -152,7 +152,7 @@ impl Game<'_> {
             // vanilla entity types and must not discard this instance's data.
             Some(tag)
         } else {
-            block_entity_nbt::canonical(&tag)
+            block_entity_nbt::canonical_for_transfer(&tag)
         }
     }
 

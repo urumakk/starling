@@ -519,7 +519,10 @@ pub fn place_with_load_result(
         .collect();
     tag.insert("components".into(), Tag::Compound(own));
     let tag = Tag::Compound(tag);
-    (canonical(&tag).unwrap_or(tag), custom_data_loaded)
+    (
+        block_entity_nbt::canonical_for_transfer(&tag).unwrap_or(tag),
+        custom_data_loaded,
+    )
 }
 
 /// The slots of a `minecraft:container` component.
@@ -547,6 +550,25 @@ mod tests {
     fn snbt(text: &str) -> Tag {
         sunrise_core::nbt::parse_snbt(text).expect("snbt").0
     }
+    #[test]
+    fn extended_shulker_stacks_survive_drop_and_placement() {
+        let empty = snbt(r#"{id:"minecraft:shulker_box",x:0,y:64,z:0}"#);
+        let full = snbt(
+            r#"{id:"minecraft:shulker_box",x:0,y:64,z:0,Items:[
+                {Slot:0b,id:"minecraft:stone",count:99},
+                {Slot:3b,id:"minecraft:stone",count:100},
+                {Slot:26b,id:"minecraft:stone",count:1024,components:{"minecraft:custom_data":{v:7}}}
+            ]}"#,
+        );
+        let saved = block_entity_nbt::canonical_for_transfer(&full).unwrap();
+        for patch in [collected_components(&saved), pick(&saved)] {
+            let placed = place(&empty, &patch, false);
+            assert_eq!(placed.get("Items"), full.get("Items"));
+        }
+        let vanilla = canonical(&full).unwrap();
+        assert!(matches!(vanilla.get("Items"), Some(Tag::List(v)) if v.len() == 1));
+    }
+
     fn saved(text: &str) -> Tag {
         canonical(&snbt(text)).expect("known type")
     }
