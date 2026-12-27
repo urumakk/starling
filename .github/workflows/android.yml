@@ -1,5 +1,6 @@
 name: android
-# All four Starling APKs, on GitHub's runners: branch pushes and pull requests build each ABI and keep it
+# Preview builds default to ARM64. Release tags and opt-in manual runs keep all four ABIs.
+# Each APK is retained
 # as an artifact, signed with the debug key in STARLING_DEBUG_KEYSTORE_BASE64 so one installs over another (a
 # throwaway key where that secret is missing, as in a fork's pull request). A tag v* signs it with the release key held
 # in the secrets of the `release` environment (STARLING_KEYSTORE_BASE64, STARLING_KEY_ALIAS, STARLING_STORE_PASSWORD,
@@ -19,6 +20,10 @@ on:
     types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
+      all_abis:
+        description: Build all four Android architectures
+        type: boolean
+        default: false
       keep_symbols:
         description: Ship the library unstripped, for a profiler (simpleperf) to name its functions
         type: boolean
@@ -65,11 +70,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { abi: arm64-v8a, target: aarch64-linux-android }
-          - { abi: armeabi-v7a, target: armv7-linux-androideabi }
-          - { abi: x86, target: i686-linux-android }
-          - { abi: x86_64, target: x86_64-linux-android }
+        include: >-
+          ${{ fromJSON((startsWith(github.ref, 'refs/tags/v') || inputs.all_abis)
+            && '[{"abi":"arm64-v8a","target":"aarch64-linux-android"},{"abi":"armeabi-v7a","target":"armv7-linux-androideabi"},{"abi":"x86","target":"i686-linux-android"},{"abi":"x86_64","target":"x86_64-linux-android"}]'
+            || '[{"abi":"arm64-v8a","target":"aarch64-linux-android"}]') }}
     # The release key's environment, for a release build only (none otherwise).
     environment: ${{ (github.repository == 'starling-client/starling' && (startsWith(github.ref, 'refs/tags/v') || inputs.release_key)) && 'release' || '' }}
     runs-on: ubuntu-latest
