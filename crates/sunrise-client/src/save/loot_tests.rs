@@ -124,14 +124,21 @@ fn loaded_source_stacks_are_normalised_after_overlay_without_losing_metadata() {
         panic!("chest")
     };
     slots[1] = Some(crate::items::ItemStack::new("minecraft:gold_ingot", 2));
+    slots[3] = Some(crate::items::ItemStack::new("minecraft:stone", 1024));
     let saved = encode(&loaded, &registry, &biomes, &items);
+    let reopened = decode(&saved, &registry, &biomes).unwrap();
+    let crate::containers::BlockEntity::Chest(slots) = &reopened.block_entities[0].1 else {
+        panic!("reopened chest")
+    };
+    assert_eq!(slots[2].as_ref().unwrap().count, 150);
+    assert_eq!(slots[3].as_ref().unwrap().count, 1024);
     let Some(Tag::List(entities)) = saved.tag.get("block_entities") else {
         panic!("block entities")
     };
     let saved = &entities[0];
-    // The restored count-150 entry is dropped, not converted into a count-one stack.
+    // Both restored and newly inserted extended stacks survive the overlay.
     // The valid unchanged stack keeps even a component absent from the loaded catalog.
-    let expected = sunrise_core::nbt::parse_snbt(r#"[{Slot:0b,id:"minecraft:red_banner",count:1,components:{"minecraft:custom_data":{keep:99},"missing_mod:state":{keep:123}}},{Slot:1b,id:"minecraft:gold_ingot",count:2}]"#).unwrap().0;
+    let expected = sunrise_core::nbt::parse_snbt(r#"[{Slot:0b,id:"minecraft:red_banner",count:1,components:{"minecraft:custom_data":{keep:99},"missing_mod:state":{keep:123}}},{Slot:1b,id:"minecraft:gold_ingot",count:2},{Slot:2b,id:"minecraft:red_banner",count:150},{Slot:3b,id:"minecraft:stone",count:1024}]"#).unwrap().0;
     assert_eq!(saved.get("Items"), Some(&expected));
     for key in ["CustomName", "lock", "components"] {
         assert_eq!(saved.get(key), source.get(key), "{key}");
