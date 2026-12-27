@@ -48,35 +48,6 @@ pub fn section_instance(origin: [f32; 3], fade: u32, visibility: f32) -> [f32; 4
     ]
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chunk_visibility_boundaries() {
-        assert_eq!(chunk_visibility(0, 500), 0.0);
-        assert_eq!(chunk_visibility(250, 500), 0.5);
-        assert_eq!(chunk_visibility(500, 500), 1.0);
-        assert_eq!(chunk_visibility(1000, 500), 1.0);
-    }
-
-    #[test]
-    fn fade_millis_calculation() {
-        assert_eq!(fade_millis(0.5), 500);
-        assert_eq!(fade_millis(1.0), 1000);
-        assert_eq!(fade_millis(0.0), 0);
-    }
-
-    #[test]
-    fn section_instance_unfaded() {
-        let inst = section_instance([16.0, 32.0, 48.0], 0, 1.0);
-        assert_eq!(inst[0], 16.0);
-        assert_eq!(inst[1], 32.0);
-        assert_eq!(inst[2], 48.0);
-        assert_eq!(inst[3], 1.0 / UV_STEPS);
-    }
-}
-
 /// The default flat normal map texel value `[128, 128, 255, 255]`.
 pub const FLAT_NORMAL: [u8; 4] = [128, 128, 255, 255];
 
@@ -253,3 +224,33 @@ impl WeatherTime {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_visibility_boundaries() {
+        assert_eq!(chunk_visibility(0, 500), 0.0);
+        assert_eq!(chunk_visibility(250, 500), 0.5);
+        assert_eq!(chunk_visibility(500, 500), 1.0);
+        assert_eq!(chunk_visibility(1000, 500), 1.0);
+    }
+
+    #[test]
+    fn fade_millis_calculation() {
+        assert_eq!(fade_millis(0.5), 500);
+        assert_eq!(fade_millis(1.0), 1000);
+        assert_eq!(fade_millis(0.0), 0);
+    }
+
+    #[test]
+    fn section_instance_unfaded() {
+        let inst = section_instance([16.0, 32.0, 48.0], 0, 1.0);
+        assert_eq!(inst[0], 16.0);
+        assert_eq!(inst[1], 32.0);
+        assert_eq!(inst[2], 48.0);
+        assert_eq!(inst[3], 1.0 / UV_STEPS);
+    }
+}
+
