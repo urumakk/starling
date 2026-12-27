@@ -308,6 +308,144 @@ fn translate_fabric_items<R: io::Read + io::Seek>(
     Ok(items)
 }
 
+/// Only migrate the mod's own legacy recipes. Modern files always win.
+fn legacy_recipe_target(name: &str, id: &str) -> Option<String> {
+    if matches!(id, "minecraft" | "sunrise" | "c") {
+        return None;
+    }
+    let path = name
+        .strip_prefix("data/")?
+        .strip_prefix(id)?
+        .strip_prefix("/recipes/")?;
+    let stem = path.strip_suffix(".json")?;
+    if !recipe_path(stem) {
+        return None;
+    }
+    Some(format!("data/{id}/recipe/{path}"))
+}
+
+fn recipe_path(path: &str) -> bool {
+    path.len() <= 256
+        && path.split('/').all(|part| {
+            !part.is_empty()
+                && !part.ends_with('.')
+                && part.bytes().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(&c)
+                })
+        })
+}
+
+/// Convert vanilla JSON only. Never discard conditions, components or custom serializers.
+fn convert_legacy_recipe(bytes: &[u8]) -> Option<Vec<u8>> {
+    use serde_json::Value;
+
+    fn valid(id: &str) -> bool {
+        let (ns, path) = id.split_once(':').unwrap_or(("minecraft", id));
+        !ns.contains('/') && recipe_path(ns) && recipe_path(path)
+    }
+    fn ingredient(v: &mut Value) -> Option<()> {
+        let obj = v.as_object()?;
+        if obj.len() != 1 {
+            return None;
+        }
+        let text = if let Some(item) = obj.get("item") {
+            let id = item.as_str()?;
+            valid(id).then(|| id.to_owned())?
+        } else {
+            let tag = obj.get("tag")?.as_str()?;
+            valid(tag).then(|| format!("#{tag}"))?
+        };
+        *v = Value::String(text);
+        Some(())
+    }
+
+    let mut value: Value = serde_json::from_slice(bytes).ok()?;
+    let obj = value.as_object_mut()?;
+    let kind = obj.get("type")?.as_str()?.strip_prefix("minecraft:")?;
+    let cooking = match kind {
+        "smelting" | "blasting" | "smoking" | "campfire_cooking" => true,
+        "crafting_shapeless" | "crafting_shaped" => false,
+        _ => return None,
+    };
+    let shaped = kind == "crafting_shaped";
+    for (field, v) in obj.iter() {
+        match field.as_str() {
+            "type" | "result" => (),
+            "group" if v.is_string() => (),
+            "category" => {
+                let category = v.as_str()?;
+                if !(category == "misc"
+                    || (cooking && matches!(category, "food" | "blocks"))
+                    || (!cooking && matches!(category, "building" | "redstone" | "equipment")))
+                {
+                    return None;
+                }
+            }
+            "ingredient" if cooking => (),
+            "experience" if cooking && v.as_f64().is_some_and(|x| (0.0..=1000.0).contains(&x)) => (),
+            "cookingtime" if cooking && v.as_u64().is_some_and(|t| (1..=72000).contains(&t)) => (),
+            "pattern" | "key" if shaped => (),
+            "ingredients" if !cooking && !shaped => (),
+            _ => return None,
+        }
+    }
+    if cooking {
+        ingredient(obj.get_mut("ingredient")?)?;
+    } else if shaped {
+        let rows = obj.get("pattern")?.as_array()?;
+        let width = rows.first()?.as_str()?.len();
+        if !(1..=3).contains(&width) || rows.len() > 3 {
+            return None;
+        }
+        let mut symbols = std::collections::BTreeSet::new();
+        for row in rows {
+            let row = row.as_str()?;
+            if row.len() != width || !row.is_ascii() {
+                return None;
+            }
+            symbols.extend(row.bytes().filter(|&c| c != b' '));
+        }
+        let keys = obj.get_mut("key")?.as_object_mut()?;
+        if keys.is_empty() || keys.len() != symbols.len() {
+            return None;
+        }
+        for (key, v) in keys {
+            if key.len() != 1 || !symbols.contains(&key.as_bytes()[0]) {
+                return None;
+            }
+            ingredient(v)?;
+        }
+    } else {
+        let items = obj.get_mut("ingredients")?.as_array_mut()?;
+        if !(1..=9).contains(&items.len()) {
+            return None;
+        }
+        for item in items {
+            ingredient(item)?;
+        }
+    }
+    let result = obj.get_mut("result")?;
+    if cooking {
+        let id = result.as_str()?;
+        if !valid(id) {
+            return None;
+        }
+        *result = serde_json::json!({"id": id});
+    } else {
+        let fields = result.as_object_mut()?;
+        let item = fields.remove("item")?;
+        if !valid(item.as_str()?)
+            || fields.iter().any(|(k, v)| {
+                k != "count" || !v.as_u64().is_some_and(|n| (1..=64).contains(&n))
+            })
+        {
+            return None;
+        }
+        fields.insert("id".into(), item);
+    }
+    serde_json::to_vec(&value).ok()
+}
+
 /// Stage original Fabric resources for Sunrise. Never invoke a JVM or enable a mod.
 fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
     use sha2::{Digest, Sha256, Sha512};
@@ -367,6 +505,45 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
         }
     }
     let translation = translate_fabric_items(&mut archive, &meta, &names, id);
+    // Bound allocations and decompression even for misleading ZIP size fields.
+    let mut recipes = Vec::new();
+    let mut skipped = 0usize;
+    let mut budget = 4 * 1024 * 1024u64;
+    for name in &names {
+        let Some(target) = legacy_recipe_target(name, id) else {
+            continue;
+        };
+        if seen.contains(&target) {
+            continue;
+        }
+        if recipes.len() >= 256 || budget == 0 {
+            skipped += 1;
+            continue;
+        }
+        let limit = budget.min(64 * 1024);
+        let mut bytes = Vec::new();
+        archive
+            .by_name(name)
+            .map_err(io::Error::other)?
+            .take(limit + 1)
+            .read_to_end(&mut bytes)?;
+        budget = budget.saturating_sub(bytes.len() as u64);
+        if bytes.len() as u64 <= limit
+            && let Some(json) = convert_legacy_recipe(&bytes)
+        {
+            recipes.push((target, json));
+        } else {
+            skipped += 1;
+        }
+    }
+    let recipe_summary = if recipes.is_empty() && skipped == 0 {
+        String::new()
+    } else {
+        format!(
+            "Legacy recipes: {} converted, {skipped} skipped. ",
+            recipes.len()
+        )
+    };
     drop(archive);
     // The adapter is deliberately bound to the tested Fabric release, not its display name.
     let fingerprint = hash(path)?;
@@ -469,11 +646,22 @@ capabilities = ["registries"]
                 .map_err(io::Error::other)?;
             }
         } else {
+            let namespaces = if recipes.is_empty() {
+                String::new()
+            } else {
+                format!("namespaces = [\"{id}\"]\n")
+            };
             writeln!(
                 writer,
-                "id = \"{bridge}\"\nname = \"{id} (resources only)\"\nversion = \"0.2.0\"\nside = \"both\"\napi = \"0.2\"\ncapabilities = [\"registries\"]\n\n[[jar]]\nid = \"{id}\"\nversion = \"{version}\"\nsha512 = \"{}\"",
+                "id = \"{bridge}\"\nname = \"{id} (resources only)\"\nversion = \"0.2.0\"\nside = \"both\"\napi = \"0.2\"\ncapabilities = [\"registries\"]\n{namespaces}\n[[jar]]\nid = \"{id}\"\nversion = \"{version}\"\nsha512 = \"{}\"",
                 reference.sha512()
             )?;
+        }
+        for (target, json) in recipes {
+            writer
+                .start_file(target, zip::write::SimpleFileOptions::default())
+                .map_err(io::Error::other)?;
+            writer.write_all(&json)?;
         }
     }
     let bytes = writer.finish().map_err(io::Error::other)?.into_inner();
@@ -510,11 +698,11 @@ capabilities = ["registries"]
         } else {
             match &translation {
                 Ok(items) => format!(
-                    "{id}: {} plain items translated; {resources} assets/data. Enable in a new world under Mods & Data Packs.",
+                    "{id}: {recipe_summary}{} plain items translated; {resources} assets/data. Enable in a new world under Mods & Data Packs.",
                     items.len()
                 ),
                 Err(reason) => format!(
-                    "{id}: {resources} assets/data files only; {code_summary}. Not translated: {reason}. Options > Mods"
+                    "{id}: {recipe_summary}{resources} assets/data files only; {code_summary}. Not translated: {reason}. Options > Mods"
                 ),
             }
         },
@@ -932,6 +1120,104 @@ mod tests {
             fabric_code_summary(&meta, &names),
             "2 classes, 2 entrypoint groups, 1 mixin configs, 1 nested jars"
         );
+    }
+
+    #[test]
+    fn legacy_recipe_formats() {
+        let convert = |bytes: &[u8]| {
+            serde_json::from_slice::<serde_json::Value>(&convert_legacy_recipe(bytes).unwrap())
+                .unwrap()
+        };
+        let furnace = convert(
+            br#"{"type":"minecraft:smelting","ingredient":{"item":"minecraft:rotten_flesh"},
+                "result":"minecraft:leather","experience":0.1,"cookingtime":200}"#,
+        );
+        assert_eq!(furnace["ingredient"], "minecraft:rotten_flesh");
+        assert_eq!(furnace["result"]["id"], "minecraft:leather");
+        assert_eq!(furnace["cookingtime"], 200);
+        let craft = convert(
+            br#"{"type":"minecraft:crafting_shapeless","ingredients":[{"tag":"minecraft:wool"}],
+                "result":{"item":"minecraft:string","count":4}}"#,
+        );
+        assert_eq!(craft["ingredients"][0], "#minecraft:wool");
+        assert_eq!(craft["result"]["count"], 4);
+        let shaped = convert(
+            br#"{"type":"minecraft:crafting_shaped","pattern":["XX"," X"],
+                "key":{"X":{"item":"minecraft:stone"}},"result":{"item":"minecraft:stone_button"}}"#,
+        );
+        assert_eq!(shaped["key"]["X"], "minecraft:stone");
+        assert_eq!(shaped["result"]["id"], "minecraft:stone_button");
+    }
+
+    #[test]
+    fn legacy_recipe_refusals() {
+        for name in [
+            "data/demo/recipes/../escape.json",
+            "data/demo/recipe/modern.json",
+            "data/other/recipes/item.json",
+            "data/demo/recipes/.json",
+        ] {
+            assert!(legacy_recipe_target(name, "demo").is_none());
+        }
+        assert!(legacy_recipe_target("data/minecraft/recipes/x.json", "minecraft").is_none());
+        let bad: &[&[u8]] = &[
+            b"{",
+            br#"{"type":"other:smelting","ingredient":{"item":"stone"},"result":"glass"}"#,
+            br#"{"type":"minecraft:smelting","ingredient":{"item":"a","tag":"b"},"result":"c"}"#,
+            br#"{"type":"minecraft:smelting","ingredient":{"item":"a"},"result":"c","conditions":[]}"#,
+            br#"{"type":"minecraft:crafting_shapeless","ingredients":[{"item":"a"}],
+                "result":{"item":"b","count":0}}"#,
+            br#"{"type":"minecraft:crafting_shaped","pattern":["A"],"key":{"B":{"item":"a"}},
+                "result":{"item":"b"}}"#,
+        ];
+        for bytes in bad {
+            assert!(convert_legacy_recipe(bytes).is_none());
+        }
+    }
+
+    #[test]
+    fn fabric_layer_migrates_only_missing_recipes() {
+        use std::io::Read;
+
+        let dir = scratch("legacy-recipes");
+        let jar = dir.join("demo.jar");
+        let places = Places {
+            game: dir.clone(),
+            resources: dir.join("resources"),
+        };
+        let meta = br#"{"schemaVersion":1,"id":"demo","version":"1.0"}"#;
+        let old = br#"{"type":"minecraft:smelting","ingredient":{"item":"minecraft:rotten_flesh"},
+            "result":"minecraft:leather","experience":0.1,"cookingtime":200}"#;
+        let modern = br#"{"type":"minecraft:smelting","ingredient":"minecraft:sand",
+            "result":{"id":"minecraft:glass"},"experience":0.1,"cookingtime":200}"#;
+        zip_of(
+            &jar,
+            &[
+                ("fabric.mod.json", meta),
+                ("data/demo/recipes/food/leather.json", old),
+                ("data/demo/recipes/glass.json", old),
+                ("data/demo/recipe/glass.json", modern),
+                ("data/demo/recipes/bad.json", b"{"),
+            ],
+        );
+        let added = install(&jar, "demo.jar", &places).unwrap();
+        assert!(
+            added.message.contains("Legacy recipes: 1 converted, 1 skipped")
+        );
+        let path = added.path.unwrap();
+        let package = sunrise_mod_package::Package::read(&path).unwrap();
+        assert!(package.manifest.owned_namespaces().any(|ns| ns == "demo"));
+        let mut zip = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+        assert!(zip.by_name("data/demo/recipe/glass.json").is_err());
+        assert!(zip.by_name("data/demo/recipe/bad.json").is_err());
+        let mut json = String::new();
+        zip.by_name("data/demo/recipe/food/leather.json")
+            .unwrap()
+            .read_to_string(&mut json)
+            .unwrap();
+        assert!(json.contains("minecraft:leather"));
+        drop(zip);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
