@@ -1,6 +1,7 @@
 """Build a standalone synthetic Fabric item probe. API stubs used only at compile time."""
 from itertools import permutations
 from pathlib import Path
+import io
 import json, os, struct, subprocess, sys, tempfile, zipfile, zlib
 
 STUBS = {
@@ -128,6 +129,13 @@ MULTI = {
         }
     }""",
 }
+# Same registrations, but the public factory and its keys live only in a nested library.
+NESTED = {
+    name.replace("bridgeprobe", "nestedprobe"): source.replace("bridgeprobe", "nestedprobe")
+    .replace("jar_multi_probe", "jar_nested_probe")
+    for name, source in MULTI.items()
+}
+
 MULTI_NEGATIVE = {
     "bridgeprobe.EmptyUtility": "final class EmptyUtility { private EmptyUtility() {} }",
     "bridgeprobe.CycleRoot": """public final class CycleRoot implements ModInitializer {
@@ -255,7 +263,7 @@ def build(out):
             f=temp/"bridgeprobe"/(cls+".java"); f.parent.mkdir(parents=True,exist_ok=True)
             f.write_text("package bridgeprobe;\n"+IMPORTS+source.replace("HelperProbe" if "class HelperProbe" in source else "Probe",cls))
             sources.append(f)
-        for fqcn, source in (MULTI | MULTI_NEGATIVE).items():
+        for fqcn, source in (MULTI | MULTI_NEGATIVE | NESTED).items():
             f=temp/(fqcn.replace(".","/")+".java")
             f.parent.mkdir(parents=True,exist_ok=True)
             f.write_text("package "+fqcn.rsplit(".",1)[0]+";\n"+IMPORTS+source)
@@ -264,7 +272,7 @@ def build(out):
         subprocess.run(javac+["-source","21","-target","21","-g:none","-d",str(temp/"classes")]+list(map(str,sources)), check=True)
         for cls in mutations:
             (out/(cls+".class")).write_bytes((temp/"classes"/"bridgeprobe"/(cls+".class")).read_bytes())
-        for fqcn in MULTI | MULTI_NEGATIVE:
+        for fqcn in MULTI | MULTI_NEGATIVE | NESTED:
             classpath=fqcn.replace(".","/")+".class"
             dst=out/classpath
             dst.parent.mkdir(parents=True,exist_ok=True)
@@ -278,8 +286,27 @@ def build(out):
                 "main": [{"adapter": "default", "value": f"bridgeprobe.{cls}"}],
                 "client": [],
             }
+        if classes is NESTED:
+            nested = io.BytesIO()
+            with zipfile.ZipFile(nested, "w", zipfile.ZIP_DEFLATED) as lib:
+                lib.writestr("fabric.mod.json", json_bytes({
+                    "schemaVersion": 1, "id": "probe_factory", "version": "1.0.0"
+                }))
+                for name in NESTED:
+                    if ".factory." in name:
+                        path = name.replace(".", "/") + ".class"
+                        lib.write(out/path, path)
+            manifest["name"] = "JAR Nested Probe"
+            manifest["entrypoints"]["main"] = ["nestedprobe.MultiProbe"]
+            manifest["depends"]["probe_factory"] = "1.0.0"
+            manifest["jars"] = [{"file": "META-INF/jars/factory.jar"}]
         with zipfile.ZipFile(out/filename,"w",zipfile.ZIP_DEFLATED) as jar:
             jar.writestr("fabric.mod.json",json_bytes(manifest))
+            if classes is NESTED:
+                jar.writestr("META-INF/jars/factory.jar", nested.getvalue())
+                commands = "".join(f"give @s {namespace}:{entry[0]} {count}\n"
+                                   for entry, count in zip(entries, [22, 65, 11, 8], strict=True))
+                jar.writestr(f"data/{namespace}/function/teste.mcfunction", commands)
             if cls == "BatchProbe":
                 commands = "".join(f"give @s {namespace}:{path} 17\n" for path, *_ in entries)
                 jar.writestr(f"data/{namespace}/function/teste.mcfunction", commands)
@@ -287,6 +314,8 @@ def build(out):
                 jar.write(out/(cls+".class"),f"bridgeprobe/{cls}.class")
             else:
                 for fqcn in classes:
+                    if classes is NESTED and ".factory." in fqcn:
+                        continue
                     classpath=fqcn.replace(".","/")+".class"
                     jar.write(out/classpath, classpath)
             for path,color,en,pt in entries:
@@ -315,6 +344,10 @@ def build(out):
             entries+[("jade_chip",(41,190,115),"Jade Chip","Fragmento de jade"),
                      ("onyx_chip",(65,56,83),"Onyx Chip","Fragmento de ônix")],
             classes=MULTI)
+    package("jar_nested_probe", "MultiProbe", "Jar-Nested-Probe-1.0.0.jar",
+            entries+[("jade_chip",(41,190,115),"Jade Chip","Fragmento de jade"),
+                     ("onyx_chip",(65,56,83),"Onyx Chip","Fragmento de ônix")],
+            classes=NESTED)
     return out
 if __name__=="__main__":
     print(build(sys.argv[1] if len(sys.argv)>1 else "probe-output"))

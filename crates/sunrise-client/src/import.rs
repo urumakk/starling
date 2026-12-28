@@ -11,6 +11,8 @@ use std::thread::JoinHandle;
 
 #[path = "fabric_item_bridge.rs"]
 mod fabric_item_bridge;
+#[path = "fabric_nested.rs"]
+mod fabric_nested;
 
 /// Where files to import arrive.
 pub fn inbox_dir() -> PathBuf {
@@ -313,44 +315,7 @@ fn translate_fabric_items<R: io::Read + io::Seek>(
     id: &str,
 ) -> Result<Vec<fabric_item_bridge::Item>, &'static str> {
     use std::io::Read;
-    let class = fabric_item_entrypoint(meta, names, id)?;
-    let class_file = format!("{class}.class");
-    let class_entries = names
-        .iter()
-        .filter(|n| n.ends_with(".class"))
-        .collect::<Vec<_>>();
-    if class_entries.len() > fabric_item_bridge::ARCHIVE_CLASS_LIMIT {
-        return Err("archive class limit");
-    }
-    if !names.contains(&class_file) {
-        return Err("missing entrypoint class");
-    }
-    let mut total = 0usize;
-    let mut classes = Vec::with_capacity(class_entries.len());
-    for entry in class_entries {
-        let name = entry.strip_suffix(".class").ok_or("invalid class path")?;
-        let remaining = fabric_item_bridge::ARCHIVE_CODE_LIMIT
-            .checked_sub(total)
-            .ok_or("archive code limit")?;
-        let limit = remaining.min(fabric_item_bridge::CLASS_LIMIT);
-        let mut bytes = Vec::new();
-        archive
-            .by_name(entry)
-            .map_err(|_| "missing class")?
-            .take((limit + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|_| "cannot read class")?;
-        if bytes.len() > limit {
-            return Err("archive or class code limit");
-        }
-        total += bytes.len();
-        classes.push((name, bytes));
-    }
-    let inputs = classes
-        .iter()
-        .map(|(name, bytes)| (*name, bytes.as_slice()))
-        .collect::<Vec<_>>();
-    let items = fabric_item_bridge::translate_classes(&inputs, &class, id)?;
+    let items = fabric_nested::translate(archive, meta, names, id)?;
     for item in &items {
         let path = format!("assets/{id}/items/{}.json", item.path);
         let mut model = Vec::new();
@@ -1752,13 +1717,18 @@ mod tests {
     #[test]
     #[ignore]
     fn fabric_layer_imports_multi_class_probe() {
-        let jar = fabric_item_bridge::probe_dir().join("Jar-MultiClass-Probe-1.0.0.jar");
+        check_library_probe("Jar-MultiClass-Probe-1.0.0.jar", "jar_multi_probe");
+        check_library_probe("Jar-Nested-Probe-1.0.0.jar", "jar_nested_probe");
+    }
+
+    fn check_library_probe(filename: &str, namespace: &str) {
+        let jar = fabric_item_bridge::probe_dir().join(filename);
         let dir = scratch("fabric-multiclass");
         let places = Places {
             game: dir.clone(),
             resources: dir.join("resources"),
         };
-        let result = install(&jar, "Jar-MultiClass-Probe-1.0.0.jar", &places).unwrap();
+        let result = install(&jar, filename, &places).unwrap();
         assert!(
             result.message.contains("4 plain items translated"),
             "{}",
@@ -1780,7 +1750,7 @@ mod tests {
                 content
                     .items
                     .iter()
-                    .any(|item| item.id == format!("jar_multi_probe:{name}")
+                    .any(|item| item.id == format!("{namespace}:{name}")
                         && item.max_stack_size == Some(count))
             );
         }
