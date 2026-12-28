@@ -1,5 +1,5 @@
 //! Bounded, opt-in recognition of straight-line Fabric item registrations across a closed set of mod classes.
-//! Supports explicit Identifier.parse("namespace:path") and signed iinc on integer locals.
+//! Tracks immutable item identifiers and keys, including derived paths, within the manifest namespace.
 //! No JVM, reflection, native code, or arbitrary method execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
@@ -149,14 +149,55 @@ fn expect(s: &mut Vec<Value>, v: Value) -> Result<()> {
         Err("unexpected operand")
     }
 }
+const PATH_LIMIT: usize = 128;
 fn path_ok(path: &str) -> bool {
     !path.is_empty()
-        && path.len() <= 128
+        && path.len() <= PATH_LIMIT
         && path.split('/').all(|p| {
             !p.is_empty()
                 && p.bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
         })
+}
+// Every Value::Id already belongs to the one checked manifest namespace.
+// Validate each intermediate path, even when a later withPath would replace it.
+fn identifier_call(s: &mut Vec<Value>, namespace: &str, name: &str, desc: &str) -> Result<Value> {
+    match (name, desc) {
+        ("getPath" | "getNamespace", "()Ljava/lang/String;") => {
+            let Value::Id(path) = pop(s)? else {
+                return Err("expected identifier receiver");
+            };
+            Ok(Value::Text(if name == "getPath" {
+                path
+            } else {
+                namespace.into()
+            }))
+        }
+        (
+            "withPath" | "withPrefix" | "withSuffix",
+            "(Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",
+        ) => {
+            let Value::Text(part) = pop(s)? else {
+                return Err("expected identifier path string");
+            };
+            let Value::Id(path) = pop(s)? else {
+                return Err("expected identifier receiver");
+            };
+            if part.len() > PATH_LIMIT {
+                return Err("invalid derived item path");
+            }
+            let path = match name {
+                "withPrefix" => part + &path,
+                "withSuffix" => path + &part,
+                _ => part,
+            };
+            if !path_ok(&path) {
+                return Err("invalid derived item path");
+            }
+            Ok(Value::Id(path))
+        }
+        _ => Err("unsupported Identifier method or descriptor"),
+    }
 }
 fn code<'a>(r: &mut Reader<'a>, p: &Pool) -> Result<(&'a [u8], usize, usize)> {
     let mut found = None;
@@ -376,7 +417,7 @@ impl<'classes, 'code> Vm<'classes, 'code> {
             self.run(index, m, Vec::new(), depth)?;
         }
         if self.states[index].fields.iter().any(|v| v.is_none()) {
-            return Err("uninitialized item field");
+            return Err("uninitialized mod field");
         }
         self.states[index].phase = Phase::Ready;
         Ok(())
@@ -513,7 +554,11 @@ impl<'classes, 'code> Vm<'classes, 'code> {
                     (
                         owner,
                         name,
-                        desc @ ("Lnet/minecraft/world/item/Item;" | "Ljava/lang/String;" | "I"),
+                        desc @ ("Lnet/minecraft/world/item/Item;"
+                        | "Lnet/minecraft/resources/Identifier;"
+                        | "Lnet/minecraft/resources/ResourceKey;"
+                        | "Ljava/lang/String;"
+                        | "I"),
                     ) => {
                         let target = self.class_index(class_idx, owner)?;
                         let idx = classes[target]
@@ -532,23 +577,26 @@ impl<'classes, 'code> Vm<'classes, 'code> {
                 },
                 0xb3 => {
                     let (owner, name, desc) = p.member(r.u16()?, 9)?;
-                    if owner != class.name
-                        || desc != "Lnet/minecraft/world/item/Item;"
-                        || method.name != "<clinit>"
-                    {
+                    if owner != class.name || method.name != "<clinit>" {
                         return Err("unsupported field store");
                     }
-                    expect(&mut s, Value::Registered)?;
+                    let kind = match desc {
+                        "Lnet/minecraft/world/item/Item;" => Kind::Item,
+                        "Lnet/minecraft/resources/Identifier;" => Kind::Id,
+                        "Lnet/minecraft/resources/ResourceKey;" => Kind::Key,
+                        _ => return Err("unsupported field store"),
+                    };
+                    let value = pop(&mut s)?;
+                    if !kind.accepts(&value) {
+                        return Err("static field type mismatch");
+                    }
                     let idx = class
                         .fields
                         .iter()
                         .position(|f| f.name == name && f.desc == desc)
-                        .ok_or("unknown item field")?;
-                    if self.states[class_idx].fields[idx]
-                        .replace(Value::Registered)
-                        .is_some()
-                    {
-                        return Err("duplicate item field assignment");
+                        .ok_or("unknown mod field")?;
+                    if self.states[class_idx].fields[idx].replace(value).is_some() {
+                        return Err("duplicate mod field assignment");
                     }
                 }
                 0xbb => match p.class(r.u16()?)? {
@@ -573,6 +621,10 @@ impl<'classes, 'code> Vm<'classes, 'code> {
                     _ => return Err("unsupported constructor"),
                 },
                 0xb6 => match p.member(r.u16()?, 10)? {
+                    (ID, name, desc) => {
+                        let result = identifier_call(&mut s, self.namespace, name, desc)?;
+                        s.push(result);
+                    }
                     (
                         PROPS,
                         "setId",
@@ -604,6 +656,9 @@ impl<'classes, 'code> Vm<'classes, 'code> {
                     let n = r.u16()?;
                     // Registry is an interface, its static call has an InterfaceMethodref.
                     let member = p.member(n, 10).or_else(|_| p.member(n, 11))?;
+                    if (member.0 == REG) != p.member(n, 11).is_ok() {
+                        return Err("invalid static method reference kind");
+                    }
                     match member {
                         (
                             ID,
@@ -646,15 +701,28 @@ impl<'classes, 'code> Vm<'classes, 'code> {
                             expect(&mut s, Value::ItemRegistryKey)?;
                             s.push(Value::Key(path));
                         }
-                        (
-                            REG,
-                            "register",
-                            "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)Ljava/lang/Object;",
-                        ) => {
+                        (REG, "register", desc) => {
                             let Value::Item(path, stack) = pop(&mut s)? else {
                                 return Err("expected plain item");
                             };
-                            expect(&mut s, Value::Key(path.clone()))?;
+                            let registered = match (desc, pop(&mut s)?) {
+                                (
+                                    "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)Ljava/lang/Object;",
+                                    Value::Key(key),
+                                ) => key,
+                                (
+                                    "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;",
+                                    Value::Id(id),
+                                ) => id,
+                                _ => {
+                                    return Err(
+                                        "unsupported Registry.register signature or argument",
+                                    );
+                                }
+                            };
+                            if registered != path {
+                                return Err("item registration ID mismatch");
+                            }
                             expect(&mut s, Value::ItemRegistry)?;
                             if self.items.len() >= 64 || self.items.iter().any(|i| i.path == path) {
                                 return Err("duplicate or too many items");
@@ -662,7 +730,7 @@ impl<'classes, 'code> Vm<'classes, 'code> {
                             self.items.push(Item { path, stack });
                             s.push(Value::Registered);
                         }
-                        (owner, name, desc) if p.member(n, 10).is_ok() => {
+                        (owner, name, desc) => {
                             let target = self.class_index(class_idx, owner)?;
                             let idx = classes[target]
                                 .helpers
@@ -687,7 +755,6 @@ impl<'classes, 'code> Vm<'classes, 'code> {
                                 s.push(value);
                             }
                         }
-                        _ => return Err("unsupported static call"),
                     }
                 }
                 0xc0 => {
@@ -773,7 +840,23 @@ fn parse_class<'a>(bytes: &'a [u8], class: &'a str, entry: bool) -> Result<Class
         }
         let attributes = r.u16()?;
         let initial = match desc {
-            "Lnet/minecraft/world/item/Item;" if attributes == 0 => None,
+            "Lnet/minecraft/world/item/Item;"
+            | "Lnet/minecraft/resources/Identifier;"
+            | "Lnet/minecraft/resources/ResourceKey;"
+                if attributes == 0 =>
+            {
+                None
+            }
+            "Lnet/minecraft/resources/ResourceKey;" if attributes == 1 => {
+                if p.utf(r.u16()?)? != "Signature"
+                    || r.u32()? != 2
+                    || p.utf(r.u16()?)?
+                        != "Lnet/minecraft/resources/ResourceKey<Lnet/minecraft/world/item/Item;>;"
+                {
+                    return Err("unsupported ResourceKey field signature");
+                }
+                None
+            }
             "I" | "Ljava/lang/String;" if attributes == 1 => {
                 // Only literal JVM ConstantValue, never computed/static mutable values.
                 if p.utf(r.u16()?)? != "ConstantValue" || r.u32()? != 2 {
@@ -1277,6 +1360,86 @@ mod tests {
     fn rejects_invalid_input() {
         for data in [&[][..], &[0xca, 0xfe, 0xba, 0xbe][..], &[0; 64][..]] {
             assert!(translate(data, "bridgeprobe/Probe", "jar_probe").is_err());
+        }
+    }
+    #[test]
+    fn identifier_path_limits_and_types() {
+        let desc = "(Ljava/lang/String;)Lnet/minecraft/resources/Identifier;";
+        let base = Value::Id("x".into());
+        let suffix = |part: &str| {
+            identifier_call(
+                &mut vec![base.clone(), Value::Text(part.into())],
+                "demo",
+                "withSuffix",
+                desc,
+            )
+        };
+        assert_eq!(suffix(""), Ok(base.clone()));
+        assert_eq!(
+            suffix(&"a".repeat(127)),
+            Ok(Value::Id(format!("x{}", "a".repeat(127))))
+        );
+        for part in [
+            "//",
+            "/.",
+            "/..",
+            ":x",
+            "A",
+            &"a".repeat(128),
+            &"a".repeat(129),
+        ] {
+            assert_eq!(suffix(part), Err("invalid derived item path"));
+        }
+        assert_eq!(
+            identifier_call(
+                &mut vec![Value::Key("x".into())],
+                "demo",
+                "getPath",
+                "()Ljava/lang/String;"
+            ),
+            Err("expected identifier receiver")
+        );
+        assert_eq!(
+            identifier_call(&mut vec![base, Value::Int(1)], "demo", "withPath", desc),
+            Err("expected identifier path string")
+        );
+    }
+
+    #[test]
+    fn derived_item_identifiers() {
+        let Ok(dir) = std::env::var("FABRIC_PROBE_CLASSES") else {
+            return;
+        };
+        let evaluate = |name: &str| {
+            let bytes =
+                std::fs::read(std::path::Path::new(&dir).join(format!("{name}.class"))).unwrap();
+            translate(&bytes, &format!("bridgeprobe/{name}"), "jar_ids")
+        };
+        let items = evaluate("DerivedProbe").unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|i| (i.path.as_str(), i.stack))
+                .collect::<Vec<_>>(),
+            [("cobalt_chip", 13), ("amber_chip", 29), ("jade_chip", 47)]
+        );
+        for (name, reason) in [
+            ("WrongId", "item registration ID mismatch"),
+            (
+                "WrongOverload",
+                "unsupported Identifier method or descriptor",
+            ),
+            ("ForeignId", "foreign or invalid item path"),
+            ("MutableId", "unsupported mod field"),
+            ("WrongKey", "unsupported ResourceKey field signature"),
+            ("MutableKey", "unsupported mod field"),
+            ("DuplicateId", "duplicate or too many items"),
+            ("BadPrefix", "invalid derived item path"),
+            ("BadSuffix", "invalid derived item path"),
+            ("BadPath", "invalid derived item path"),
+            ("OversizeId", "invalid derived item path"),
+        ] {
+            assert_eq!(evaluate(name), Err(reason), "{name}");
         }
     }
     #[test]

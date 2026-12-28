@@ -82,3 +82,25 @@ Tests reverse archive class order and reject missing/duplicate classes, extra un
 class names, visibility violations, field initialization cycles and cross-class method recursion.
 The multi-class fixtures also receive deterministic byte mutations. The device test still requires
 a Starling APK containing this revision.
+
+## Derived identifiers and reusable item keys
+
+The translator supports immutable static final Identifier and ResourceKey<Item> fields assigned
+once by their owner's class initializer. It recognizes Identifier.getNamespace(), getPath(),
+withPrefix(String), withSuffix(String) and withPath(String). All intermediate identifiers must
+remain in the manifest namespace and pass the same restricted path checks (1–128 bytes).
+Registry.register accepts a matching Identifier or ResourceKey for the plain item's setId key.
+A mismatch, mutable field, incompatible generic key or unsupported overload rejects the entire
+item translation. The importer can still report resource-only fallback.
+
+The same generation and test commands above include Jar-Identifier-Probe-1.0.0.jar (jar_ids)
+and eleven negative Java fixtures. The probe contains only the original entrypoint and resources.
+On a build with this change, expect **3 plain items translated**. In a fresh world with the
+probe enabled and no stack override, check one extra unit over each limit:
+
+- `/give @s jar_ids:cobalt_chip 14` — 13 + 1.
+- `/give @s jar_ids:amber_chip 30` — 29 + 1.
+- `/give @s jar_ids:jade_chip 48` — 47 + 1.
+
+This test covers symbolic item registration only. It does not exercise live Java callbacks,
+Mixins, or the independent Fabric Host.

@@ -5,12 +5,19 @@ import json, os, struct, subprocess, sys, tempfile, zipfile, zlib
 STUBS = {
     "net.fabricmc.api.ModInitializer": "public interface ModInitializer { void onInitialize(); }",
     "net.minecraft.resources.Identifier": """public class Identifier {
+        public String getNamespace() { throw new AssertionError(); }
+        public String getPath() { throw new AssertionError(); }
+        public Identifier withPrefix(String s) { throw new AssertionError(); }
+        public Identifier withSuffix(String s) { throw new AssertionError(); }
+        public Identifier withPath(String s) { throw new AssertionError(); }
+        public Identifier withPath(int n) { throw new AssertionError(); } // deliberately unsupported
         public static Identifier fromNamespaceAndPath(String a, String b) { throw new AssertionError(); }
     }""",
     "net.minecraft.resources.ResourceKey": """public class ResourceKey<T> {
         public static <T> ResourceKey<T> create(ResourceKey<? extends Registry<T>> a, Identifier b) { throw new AssertionError(); }
     }""",
     "net.minecraft.core.Registry": """public interface Registry<T> {
+        static <V, T extends V> T register(Registry<V> a, Identifier b, T c) { throw new AssertionError(); }
         static <V, T extends V> T register(Registry<V> a, ResourceKey<V> b, T c) { throw new AssertionError(); }
     }""",
     "net.minecraft.core.DefaultedRegistry": "public interface DefaultedRegistry<T> extends Registry<T> {}",
@@ -41,6 +48,25 @@ PROBE = """public final class Probe implements ModInitializer {
             Identifier.fromNamespaceAndPath("jar_probe", "amber_chip"));
         Registry.register(BuiltInRegistries.ITEM, another, new Item(
             new Item.Properties().setId(another)));
+    }
+}"""
+DERIVED = """public final class Probe implements ModInitializer {
+    private static final Identifier BASE = Identifier.fromNamespaceAndPath("jar_ids", "chip");
+    private static final Identifier BLUE = BASE.withPrefix("cobalt_");
+    private static final ResourceKey<Item> BLUE_KEY = ResourceKey.create(Registries.ITEM, BLUE);
+
+    public void onInitialize() {
+        Registry.register(BuiltInRegistries.ITEM, BLUE,
+            new Item(new Item.Properties().setId(BLUE_KEY).stacksTo(13)));
+        Identifier amber = BASE.withPath("amber").withSuffix("_chip");
+        ResourceKey<Item> key = ResourceKey.create(Registries.ITEM, amber);
+        Registry.register(BuiltInRegistries.ITEM, key,
+            new Item(new Item.Properties().setId(key).stacksTo(29)));
+        Identifier jade = Identifier.fromNamespaceAndPath(BLUE.getNamespace(), BASE.getPath())
+            .withPrefix("jade_");
+        ResourceKey<Item> jadeKey = ResourceKey.create(Registries.ITEM, jade);
+        Registry.register(BuiltInRegistries.ITEM, jade,
+            new Item(new Item.Properties().setId(jadeKey).stacksTo(47)));
     }
 }"""
 HELPER = """public final class HelperProbe implements ModInitializer {
@@ -137,6 +163,19 @@ def build(out):
         base=PROBE
         mutations={
             "Probe":base,
+            "DerivedProbe":DERIVED,
+            "WrongId":DERIVED.replace("ITEM, jade,", "ITEM, BLUE,"),
+            "WrongOverload":DERIVED.replace('withPath("amber")', 'withPath(2)'),
+            "ForeignId":DERIVED.replace('"jar_ids"', '"foreign"'),
+            "MutableId":DERIVED.replace("final Identifier BASE", "Identifier BASE"),
+            "MutableKey":DERIVED.replace("final ResourceKey<Item>", "ResourceKey<Item>"),
+            "WrongKey":DERIVED.replace("ResourceKey<Item> BLUE_KEY", "ResourceKey<?> BLUE_KEY")
+                             .replace(".setId(BLUE_KEY)", ".setId(ResourceKey.create(Registries.ITEM, BLUE))"),
+            "DuplicateId":DERIVED.replace('"jade_"', '"amber_"'),
+            "BadPrefix":DERIVED.replace('"jade_"', '"../"'),
+            "BadSuffix":DERIVED.replace('"_chip"', '":chip"'),
+            "BadPath":DERIVED.replace('"amber"', '"bad//path"'),
+            "OversizeId":DERIVED.replace('"jade_"', '"' + 'a' * 125 + '"'),
             "Foreign":base.replace('"jar_probe"', '"minecraft"'),
             "BadStack":base.replace("size * 3", "100"),
             "Unsupported":base.replace("int size = 7;", "int size = Math.abs(-7);"),
@@ -174,7 +213,7 @@ def build(out):
             dst.parent.mkdir(parents=True,exist_ok=True)
             dst.write_bytes((temp/"classes"/classpath).read_bytes())
     def package(namespace, cls, filename, entries, classes=None):
-        manifest={"schemaVersion":1,"id":namespace,"version":"1.0.0","name":{"Probe":"JAR Bridge Probe","HelperProbe":"JAR Helper Probe","MultiProbe":"JAR Multi-Class Probe"}[cls],
+        manifest={"schemaVersion":1,"id":namespace,"version":"1.0.0","name":{"Probe":"JAR Bridge Probe","DerivedProbe":"JAR Identifier Probe","HelperProbe":"JAR Helper Probe","MultiProbe":"JAR Multi-Class Probe"}[cls],
                   "environment":"*","entrypoints":{"main":[f"bridgeprobe.{cls}"]},"depends":{"fabricloader":"*","minecraft":"26.3"}}
         with zipfile.ZipFile(out/filename,"w",zipfile.ZIP_DEFLATED) as jar:
             jar.writestr("fabric.mod.json",json_bytes(manifest))
@@ -193,6 +232,8 @@ def build(out):
     entries=[("cobalt_chip",(44,125,230),"Cobalt Chip","Fragmento de cobalto"),
              ("amber_chip",(239,151,38),"Amber Chip","Fragmento de âmbar")]
     package("jar_probe","Probe","Jar-Bridge-Probe-1.0.0.jar",entries)
+    package("jar_ids","DerivedProbe","Jar-Identifier-Probe-1.0.0.jar",
+            entries+[("jade_chip",(41,190,115),"Jade Chip","Fragmento de jade")])
     package("jar_helper_probe","HelperProbe","Jar-Helper-Probe-1.0.0.jar",
             entries+[("jade_chip",(41,190,115),"Jade Chip","Fragmento de jade")])
     package("jar_multi_probe","MultiProbe","Jar-MultiClass-Probe-1.0.0.jar",
