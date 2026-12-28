@@ -382,9 +382,7 @@ fn convert_legacy_recipe(bytes: &[u8]) -> Option<Vec<u8>> {
                 }
             }
             "ingredient" if cooking => (),
-            "experience" if cooking && v.as_f64().is_some_and(|x| (0.0..=1000.0).contains(&x)) => {
-                ()
-            }
+            "experience" if cooking && v.as_f64().is_some_and(|x| (0.0..=1000.0).contains(&x)) => {}
             "cookingtime" if cooking && v.as_u64().is_some_and(|t| (1..=72000).contains(&t)) => (),
             "pattern" | "key" if shaped => (),
             "ingredients" if !cooking && !shaped => (),
@@ -757,13 +755,13 @@ capabilities = ["registries"]
                         zip::write::SimpleFileOptions::default(),
                     )
                     .map_err(io::Error::other)?;
-                serde_json::to_writer(
-                    &mut writer,
-                    &serde_json::json!({
-                        "template": "minecraft:stick", "max_stack_size": item.stack
-                    }),
-                )
-                .map_err(io::Error::other)?;
+                let mut declaration = serde_json::json!({
+                    "template": "minecraft:stick", "max_stack_size": item.stack
+                });
+                if let Some(rarity) = item.rarity {
+                    declaration["rarity"] = rarity.into();
+                }
+                serde_json::to_writer(&mut writer, &declaration).map_err(io::Error::other)?;
             }
         } else {
             let namespaces = if recipes.is_empty() {
@@ -1467,6 +1465,85 @@ mod tests {
                 .iter()
                 .any(|i| i.id == "jar_probe:amber_chip" && i.max_stack_size == Some(64))
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fabric_layer_preserves_explicit_rarity() {
+        use sunrise_mod_package::content::{Content, Rarity};
+        let Some(probes) = std::env::var_os("FABRIC_PROBE_CLASSES") else {
+            return;
+        };
+        let dir = scratch("fabric-rarity");
+        let jar = Path::new(&probes).join("Jar-Rarity-Probe-1.0.0.jar");
+        let result = fabric_layer(&jar, &dir).unwrap();
+        assert!(
+            result.message.contains("5 plain items translated"),
+            "{}",
+            result.message
+        );
+        let path = result.path.unwrap();
+        let package = sunrise_mod_package::Package::read(&path).unwrap();
+        let content = Content::read(&path, &package.manifest).unwrap();
+        let mut zip = zip::ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        let expected = [
+            ("plain_shard", None),
+            ("common_shard", Some(Rarity::Common)),
+            ("shard", Some(Rarity::Uncommon)),
+            ("rare_shard", Some(Rarity::Rare)),
+            ("epic_shard", Some(Rarity::Epic)),
+        ];
+        assert_eq!(content.items.len(), expected.len());
+        for (name, rarity) in expected {
+            let id = format!("jar_rarity:{name}");
+            let item = content.items.iter().find(|i| i.id == id).unwrap();
+            assert_eq!(item.max_stack_size, Some(16), "{name}");
+            assert_eq!(item.rarity, rarity, "{name}");
+            // None also deserializes from null. Require the key to be absent.
+            let file = zip
+                .by_name(&format!("data/jar_rarity/sunrise/item/{name}.json"))
+                .unwrap();
+            let fields: serde_json::Value = serde_json::from_reader(file).unwrap();
+            assert_eq!(fields.get("rarity").is_some(), rarity.is_some(), "{name}");
+        }
+        drop(zip);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fabric_layer_drops_all_items_on_second_rarity_error() {
+        let Some(probes) = std::env::var_os("FABRIC_PROBE_CLASSES") else {
+            return;
+        };
+        let dir = scratch("fabric-rarity-invalid");
+        let jar = dir.join("invalid.jar");
+        let class = fs::read(Path::new(&probes).join("InvalidSecond.class")).unwrap();
+        let meta = br#"{"schemaVersion":1,"id":"jar_rarity","version":"1.0","entrypoints":{"main":["bridgeprobe.InvalidSecond"]}}"#;
+        let model = br#"{"model":{"type":"minecraft:model","model":"minecraft:item/stick"}}"#;
+        zip_of(
+            &jar,
+            &[
+                ("fabric.mod.json", meta),
+                ("bridgeprobe/InvalidSecond.class", &class),
+                ("assets/jar_rarity/items/shard.json", model),
+                ("assets/jar_rarity/items/invalid.json", model),
+            ],
+        );
+        let result = fabric_layer(&jar, &dir).unwrap();
+        assert!(
+            result
+                .message
+                .contains("Not translated: duplicate item rarity"),
+            "{}",
+            result.message
+        );
+        let path = result.path.unwrap();
+        let zip = zip::ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        assert!(
+            zip.file_names()
+                .all(|n| !n.unwrap().starts_with("data/jar_rarity/sunrise/item/"))
+        );
+        drop(zip);
         fs::remove_dir_all(dir).unwrap();
     }
 

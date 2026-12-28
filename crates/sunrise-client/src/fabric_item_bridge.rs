@@ -5,6 +5,8 @@
 pub struct Item {
     pub path: String,
     pub stack: u8,
+    /// Lowercase content-file spelling. An omitted rarity keeps the template's default.
+    pub rarity: Option<&'static str>,
 }
 type Result<T> = std::result::Result<T, &'static str>;
 pub(crate) const CLASS_LIMIT: usize = 1_048_576;
@@ -15,6 +17,8 @@ const MOD: &str = "net/fabricmc/api/ModInitializer";
 const ID: &str = "net/minecraft/resources/Identifier";
 const KEY: &str = "net/minecraft/resources/ResourceKey";
 const ITEM: &str = "net/minecraft/world/item/Item";
+const RARITY: &str = "net/minecraft/world/item/Rarity";
+const RARITY_DESC: &str = "Lnet/minecraft/world/item/Rarity;";
 const PROPS: &str = "net/minecraft/world/item/Item$Properties";
 const REG: &str = "net/minecraft/core/Registry";
 const BUILTIN: &str = "net/minecraft/core/registries/BuiltInRegistries";
@@ -125,6 +129,13 @@ impl Pool {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct Properties {
+    key: Option<String>,
+    stack: u8,
+    rarity: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Value {
     This,
     Int(i32),
@@ -135,12 +146,21 @@ enum Value {
     Key(String),
     NewProps,
     NewItem,
-    Properties(Option<String>, u8),
-    Item(String, u8),
+    Rarity(&'static str),
+    Properties(Properties),
+    Item(Item),
     Registered,
 }
 fn pop(s: &mut Vec<Value>) -> Result<Value> {
     s.pop().ok_or("operand stack underflow")
+}
+// A properties builder cannot be stored, duplicated or passed to a helper.
+// A chained setter consumes its argument and updates that same builder in place.
+fn properties(s: &mut [Value]) -> Result<&mut Properties> {
+    match s.last_mut() {
+        Some(Value::Properties(props)) => Ok(props),
+        _ => Err("expected item properties"),
+    }
 }
 fn expect(s: &mut Vec<Value>, v: Value) -> Result<()> {
     if pop(s)? == v {
@@ -543,6 +563,17 @@ impl<'classes, 'code> Vm<'classes, 'code> {
                     *value = value.wrapping_add(delta);
                 }
                 0xb2 => match p.member(r.u16()?, 9)? {
+                    (RARITY, name, RARITY_DESC) => {
+                        let rarity = match name {
+                            "COMMON" => "common",
+                            "UNCOMMON" => "uncommon",
+                            "RARE" => "rare",
+                            "EPIC" => "epic",
+                            _ => return Err("unsupported rarity constant"),
+                        };
+                        s.push(Value::Rarity(rarity));
+                    }
+                    (RARITY, _, _) | (_, _, RARITY_DESC) => return Err("invalid rarity field"),
                     (REGISTRIES, "ITEM", "Lnet/minecraft/resources/ResourceKey;") => {
                         s.push(Value::ItemRegistryKey)
                     }
@@ -608,15 +639,28 @@ impl<'classes, 'code> Vm<'classes, 'code> {
                     (PROPS, "<init>", "()V") => {
                         expect(&mut s, Value::NewProps)?;
                         expect(&mut s, Value::NewProps)?;
-                        s.push(Value::Properties(None, 64));
+                        s.push(Value::Properties(Properties {
+                            key: None,
+                            stack: 64,
+                            rarity: None,
+                        }));
                     }
                     (ITEM, "<init>", "(Lnet/minecraft/world/item/Item$Properties;)V") => {
-                        let Value::Properties(Some(key), stack) = pop(&mut s)? else {
+                        let Value::Properties(Properties {
+                            key: Some(path),
+                            stack,
+                            rarity,
+                        }) = pop(&mut s)?
+                        else {
                             return Err("missing item key");
                         };
                         expect(&mut s, Value::NewItem)?;
                         expect(&mut s, Value::NewItem)?;
-                        s.push(Value::Item(key, stack));
+                        s.push(Value::Item(Item {
+                            path,
+                            stack,
+                            rarity,
+                        }));
                     }
                     _ => return Err("unsupported constructor"),
                 },
@@ -633,10 +677,11 @@ impl<'classes, 'code> Vm<'classes, 'code> {
                         let Value::Key(key) = pop(&mut s)? else {
                             return Err("missing key");
                         };
-                        let Value::Properties(None, stack) = pop(&mut s)? else {
+                        let props = properties(&mut s)?;
+                        if props.key.is_some() {
                             return Err("duplicate/invalid setId");
-                        };
-                        s.push(Value::Properties(Some(key), stack));
+                        }
+                        props.key = Some(key);
                     }
                     (PROPS, "stacksTo", "(I)Lnet/minecraft/world/item/Item$Properties;") => {
                         let Value::Int(n) = pop(&mut s)? else {
@@ -645,11 +690,23 @@ impl<'classes, 'code> Vm<'classes, 'code> {
                         if !(1..=99).contains(&n) {
                             return Err("stack size out of range");
                         }
-                        let Value::Properties(key, _) = pop(&mut s)? else {
-                            return Err("expected item properties");
-                        };
-                        s.push(Value::Properties(key, n as u8));
+                        properties(&mut s)?.stack = n as u8;
                     }
+                    (
+                        PROPS,
+                        "rarity",
+                        "(Lnet/minecraft/world/item/Rarity;)Lnet/minecraft/world/item/Item$Properties;",
+                    ) => {
+                        let Value::Rarity(rarity) = pop(&mut s)? else {
+                            return Err("expected rarity constant");
+                        };
+                        let props = properties(&mut s)?;
+                        if props.rarity.is_some() {
+                            return Err("duplicate item rarity");
+                        }
+                        props.rarity = Some(rarity);
+                    }
+                    (PROPS, "rarity", _) => return Err("unsupported rarity signature"),
                     _ => return Err("unsupported virtual call"),
                 },
                 0xb8 => {
@@ -702,7 +759,7 @@ impl<'classes, 'code> Vm<'classes, 'code> {
                             s.push(Value::Key(path));
                         }
                         (REG, "register", desc) => {
-                            let Value::Item(path, stack) = pop(&mut s)? else {
+                            let Value::Item(item) = pop(&mut s)? else {
                                 return Err("expected plain item");
                             };
                             let registered = match (desc, pop(&mut s)?) {
@@ -720,14 +777,16 @@ impl<'classes, 'code> Vm<'classes, 'code> {
                                     );
                                 }
                             };
-                            if registered != path {
+                            if registered != item.path {
                                 return Err("item registration ID mismatch");
                             }
                             expect(&mut s, Value::ItemRegistry)?;
-                            if self.items.len() >= 64 || self.items.iter().any(|i| i.path == path) {
+                            if self.items.len() >= 64
+                                || self.items.iter().any(|i| i.path == item.path)
+                            {
                                 return Err("duplicate or too many items");
                             }
-                            self.items.push(Item { path, stack });
+                            self.items.push(item);
                             s.push(Value::Registered);
                         }
                         (owner, name, desc) => {
@@ -1176,18 +1235,22 @@ mod tests {
             Item {
                 path: "cobalt_chip".into(),
                 stack: 21,
+                rarity: None,
             },
             Item {
                 path: "amber_chip".into(),
                 stack: 64,
+                rarity: None,
             },
             Item {
                 path: "jade_chip".into(),
                 stack: 10,
+                rarity: None,
             },
             Item {
                 path: "onyx_chip".into(),
                 stack: 7,
+                rarity: None,
             },
         ];
         assert_eq!(
@@ -1305,15 +1368,18 @@ mod tests {
             vec![
                 Item {
                     path: "cobalt_chip".into(),
-                    stack: 21
+                    stack: 21,
+                    rarity: None,
                 },
                 Item {
                     path: "amber_chip".into(),
-                    stack: 64
+                    stack: 64,
+                    rarity: None,
                 },
                 Item {
                     path: "jade_chip".into(),
-                    stack: 10
+                    stack: 10,
+                    rarity: None,
                 },
             ]
         );
@@ -1403,6 +1469,58 @@ mod tests {
             identifier_call(&mut vec![base, Value::Int(1)], "demo", "withPath", desc),
             Err("expected identifier path string")
         );
+    }
+
+    #[test]
+    fn explicit_rarity_and_registration_order() {
+        let Ok(dir) = std::env::var("FABRIC_PROBE_CLASSES") else {
+            return;
+        };
+        let evaluate = |name: &str| {
+            let bytes =
+                std::fs::read(std::path::Path::new(&dir).join(format!("{name}.class"))).unwrap();
+            translate(&bytes, &format!("bridgeprobe/{name}"), "jar_rarity")
+        };
+        let expected = |rarity| {
+            vec![Item {
+                path: "shard".into(),
+                stack: 16,
+                rarity,
+            }]
+        };
+        for (name, rarity) in [
+            ("Control", None),
+            ("Common", Some("common")),
+            ("Uncommon", Some("uncommon")),
+            ("Rare", Some("rare")),
+            ("Epic", Some("epic")),
+        ] {
+            assert_eq!(evaluate(name), Ok(expected(rarity)), "{name}");
+        }
+        assert_eq!(
+            evaluate("RarityDefaultStack"),
+            Ok(vec![Item {
+                path: "shard".into(),
+                stack: 64,
+                rarity: Some("uncommon"),
+            }])
+        );
+        for index in 0..6 {
+            let name = format!("RarityOrder{index}");
+            assert_eq!(evaluate(&name), Ok(expected(Some("uncommon"))), "{name}");
+        }
+        for (name, reason) in [
+            ("Twice", "duplicate item rarity"),
+            ("InvalidSecond", "duplicate item rarity"),
+            ("BadRarityName", "unsupported rarity constant"),
+            ("BadRarityOwner", "invalid rarity field"),
+            ("BadRarityType", "invalid rarity field"),
+            ("BadRarityOverload", "unsupported rarity signature"),
+            ("RarityMissingKey", "missing item key"),
+            ("RarityBadStack", "stack size out of range"),
+        ] {
+            assert_eq!(evaluate(name), Err(reason), "{name}");
+        }
     }
 
     #[test]
@@ -1563,11 +1681,13 @@ mod tests {
             vec![
                 Item {
                     path: "cobalt_chip".into(),
-                    stack: 21
+                    stack: 21,
+                    rarity: None,
                 },
                 Item {
                     path: "amber_chip".into(),
-                    stack: 64
+                    stack: 64,
+                    rarity: None,
                 }
             ]
         );

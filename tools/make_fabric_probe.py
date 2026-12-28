@@ -1,4 +1,5 @@
 """Build a standalone synthetic Fabric item probe. API stubs used only at compile time."""
+from itertools import permutations
 from pathlib import Path
 import json, os, struct, subprocess, sys, tempfile, zipfile, zlib
 
@@ -23,11 +24,16 @@ STUBS = {
     "net.minecraft.core.DefaultedRegistry": "public interface DefaultedRegistry<T> extends Registry<T> {}",
     "net.minecraft.core.registries.Registries": "public class Registries { public static ResourceKey<Registry<Item>> ITEM; }",
     "net.minecraft.core.registries.BuiltInRegistries": "public class BuiltInRegistries { public static DefaultedRegistry<Item> ITEM; }",
+    # Extra fields and the int overload exercise rejected constants, owners and descriptors.
+    "net.minecraft.world.item.Rarity": "public enum Rarity { COMMON, UNCOMMON, RARE, EPIC, LEGENDARY; public static int LEVEL; }",
+    "net.minecraft.world.item.Other": "public class Other { public static Rarity UNCOMMON; }",
     "net.minecraft.world.item.Item": """public class Item {
         public Item(Properties p) {}
         public static class Properties {
             public Properties setId(ResourceKey<Item> a) { throw new AssertionError(); }
             public Properties stacksTo(int n) { throw new AssertionError(); }
+            public Properties rarity(Rarity r) { throw new AssertionError(); }
+            public Properties rarity(int r) { throw new AssertionError(); }
         }
     }""",
 }
@@ -36,6 +42,7 @@ import net.minecraft.resources.*;
 import net.minecraft.core.*;
 import net.minecraft.core.registries.*;
 import net.minecraft.world.item.Item;
+import net.minecraft.world.item.Rarity;
 """
 PROBE = """public final class Probe implements ModInitializer {
     public void onInitialize() {
@@ -150,6 +157,53 @@ def png(color):
                 pixels.extend(tuple(min(255, int(c*light)) for c in color)+(255,))
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR",struct.pack(">IIBBBBB",16,16,8,6,0,0,0)) + chunk(b"IDAT",zlib.compress(pixels)) + chunk(b"IEND",b"")
 
+# Every input is an independent entrypoint. Only the valid multi-item probe is packaged.
+RARITY_LEVELS = ("COMMON", "UNCOMMON", "RARE", "EPIC")
+RARITY_CALLS = (".setId(KEY)", ".stacksTo(16)", ".rarity(Rarity.UNCOMMON)")
+
+
+def rarity_fixtures():
+    def registration(path, calls):
+        suffix = "" if path == "shard" else "_" + path.upper()
+        key = "KEY" + suffix
+        return f'''    private static final ResourceKey<Item> {key} = ResourceKey.create(Registries.ITEM,
+        Identifier.fromNamespaceAndPath("jar_rarity", "{path}"));
+    private static final Item SHARD{suffix} = Registry.register(BuiltInRegistries.ITEM, {key},
+        new Item(new Item.Properties(){calls.replace("KEY", key)}));
+'''
+
+    def probe(*items):
+        return ("public final class Probe implements ModInitializer {\n" + "".join(items)
+                + "    public void onInitialize() {}\n}\n")
+
+    prefix = "".join(RARITY_CALLS[:2])
+    full = "".join(RARITY_CALLS)
+    double = prefix + ".rarity(Rarity.COMMON).rarity(Rarity.UNCOMMON)"
+    single = {
+        "Control": prefix,
+        **{level.title(): prefix + f".rarity(Rarity.{level})" for level in RARITY_LEVELS},
+        "Twice": double,
+        "BadRarityName": full.replace("UNCOMMON", "LEGENDARY"),
+        "BadRarityOwner": full.replace("Rarity.UNCOMMON", "net.minecraft.world.item.Other.UNCOMMON"),
+        "BadRarityType": full.replace("Rarity.UNCOMMON", "Rarity.LEVEL"),
+        "RarityDefaultStack": full.replace(".stacksTo(16)", ""),
+        "BadRarityOverload": full.replace("Rarity.UNCOMMON", "1"),
+        "RarityMissingKey": full.replace(".setId(KEY)", ""),
+        "RarityBadStack": full.replace("(16)", "(100)"),
+        **{f"RarityOrder{i}": "".join(order) for i, order in enumerate(permutations(RARITY_CALLS))},
+    }
+    sources = {name: probe(registration("shard", calls)) for name, calls in single.items()}
+    sources["InvalidSecond"] = probe(registration("shard", full), registration("invalid", double))
+    sources["RarityProbe"] = probe(
+        registration("plain_shard", prefix),
+        registration("common_shard", single["Common"]),
+        registration("shard", single["Uncommon"]),
+        registration("rare_shard", ".rarity(Rarity.RARE).setId(KEY).stacksTo(16)"),
+        registration("epic_shard", ".stacksTo(16).rarity(Rarity.EPIC).setId(KEY)"),
+    )
+    return sources
+
+
 def build(out):
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -163,6 +217,7 @@ def build(out):
         base=PROBE
         mutations={
             "Probe":base,
+            **rarity_fixtures(),
             "DerivedProbe":DERIVED,
             "WrongId":DERIVED.replace("ITEM, jade,", "ITEM, BLUE,"),
             "WrongOverload":DERIVED.replace('withPath("amber")', 'withPath(2)'),
@@ -213,7 +268,7 @@ def build(out):
             dst.parent.mkdir(parents=True,exist_ok=True)
             dst.write_bytes((temp/"classes"/classpath).read_bytes())
     def package(namespace, cls, filename, entries, classes=None):
-        manifest={"schemaVersion":1,"id":namespace,"version":"1.0.0","name":{"Probe":"JAR Bridge Probe","DerivedProbe":"JAR Identifier Probe","HelperProbe":"JAR Helper Probe","MultiProbe":"JAR Multi-Class Probe"}[cls],
+        manifest={"schemaVersion":1,"id":namespace,"version":"1.0.0","name":{"Probe":"JAR Bridge Probe","RarityProbe":"JAR Rarity Probe","DerivedProbe":"JAR Identifier Probe","HelperProbe":"JAR Helper Probe","MultiProbe":"JAR Multi-Class Probe"}[cls],
                   "environment":"*","entrypoints":{"main":[f"bridgeprobe.{cls}"]},"depends":{"fabricloader":"*","minecraft":"26.3"}}
         with zipfile.ZipFile(out/filename,"w",zipfile.ZIP_DEFLATED) as jar:
             jar.writestr("fabric.mod.json",json_bytes(manifest))
@@ -234,6 +289,13 @@ def build(out):
     package("jar_probe","Probe","Jar-Bridge-Probe-1.0.0.jar",entries)
     package("jar_ids","DerivedProbe","Jar-Identifier-Probe-1.0.0.jar",
             entries+[("jade_chip",(41,190,115),"Jade Chip","Fragmento de jade")])
+    package("jar_rarity", "RarityProbe", "Jar-Rarity-Probe-1.0.0.jar", [
+        ("plain_shard", (165, 165, 165), "Plain Shard", "Fragmento sem raridade"),
+        ("common_shard", (210, 210, 210), "Common Shard", "Fragmento comum"),
+        ("shard", (245, 205, 55), "Uncommon Shard", "Fragmento incomum"),
+        ("rare_shard", (60, 200, 230), "Rare Shard", "Fragmento raro"),
+        ("epic_shard", (180, 70, 205), "Epic Shard", "Fragmento épico"),
+    ])
     package("jar_helper_probe","HelperProbe","Jar-Helper-Probe-1.0.0.jar",
             entries+[("jade_chip",(41,190,115),"Jade Chip","Fragmento de jade")])
     package("jar_multi_probe","MultiProbe","Jar-MultiClass-Probe-1.0.0.jar",

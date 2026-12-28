@@ -104,3 +104,28 @@ probe enabled and no stack override, check one extra unit over each limit:
 
 This test covers symbolic item registration only. It does not exercise live Java callbacks,
 Mixins, or the independent Fabric Host.
+
+## Explicit item rarity
+
+The importer recognizes a direct read of a vanilla `Rarity` constant followed by
+`Item.Properties.rarity(Rarity)`. It checks the field owner, descriptor, constant name
+and method signature. The generated item declaration preserves explicit `common`
+and omits the rarity field when the builder does not set it. Repeated rarity setters
+are outside this subset and reject the whole item translation, including earlier items.
+The importer can still keep the original resources.
+
+Use the generator and standalone bridge test above. To also exercise the package
+writer and reader on desktop, run from the repository root with the same fixture directory.
+
+```sh
+test -s /tmp/fabric-probe/RarityProbe.class && \
+  FABRIC_PROBE_CLASSES=/tmp/fabric-probe cargo test --locked -p sunrise-client-lib \
+  --no-default-features --lib import::tests::fabric_layer_
+```
+
+For a later device check, import `Jar-Rarity-Probe-1.0.0.jar` into a build with this
+change. Enable only its generated content in a disposable world. Give the player
+17 of each item with no enchantments or stack overrides. Compare the displayed
+names of `jar_rarity:plain_shard` (inherited), `common_shard` (common), `shard`
+(uncommon), `rare_shard` (rare) and `epic_shard` (epic) in that namespace.
+Each should split into 16 and 1. Check the totals again after reloading.
