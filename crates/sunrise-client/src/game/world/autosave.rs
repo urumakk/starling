@@ -4,8 +4,8 @@ use super::*;
 
 impl Game<'_> {
     pub(super) fn admit_entity_save() -> Result<()> {
-        if !sunrise_client::join_seq::visibility::passes_settled() {
-            return Err("entity pass is lifted".into());
+        if let Some(reason) = sunrise_client::join_seq::visibility::entity_save_refusal() {
+            return Err(reason.into());
         }
         Ok(())
     }
