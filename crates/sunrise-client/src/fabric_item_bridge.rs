@@ -365,6 +365,8 @@ struct ClassState {
 struct Vm<'classes, 'code> {
     classes: &'classes [Class<'code>],
     namespace: &'classes str,
+    owners: Vec<usize>,
+    delegates: Vec<u16>,
     states: Vec<ClassState>,
     items: Vec<Item>,
     budget: usize,
@@ -395,17 +397,25 @@ pub(crate) fn class_name_ok(class: &str) -> bool {
         .any(|p| class.starts_with(p))
 }
 impl<'classes, 'code> Vm<'classes, 'code> {
+    // A package name alone does not confer package access across loaders.
+    fn same_package(&self, a: usize, b: usize) -> bool {
+        self.owners[a] == self.owners[b]
+            && package(self.classes[a].name) == package(self.classes[b].name)
+    }
+
     fn class_index(&self, caller: usize, owner: &str) -> Result<usize> {
         let index = self
             .classes
             .iter()
             .position(|c| c.name == owner)
             .ok_or("unresolved mod class")?;
+        let from = self.owners[caller];
+        let to = self.owners[index];
+        if from != to && self.delegates[from] & (1u16 << to) == 0 {
+            return Err("undeclared class dependency");
+        }
         let target = &self.classes[index];
-        if index != caller
-            && target.access & 1 == 0
-            && package(target.name) != package(self.classes[caller].name)
-        {
+        if index != caller && target.access & 1 == 0 && !self.same_package(caller, index) {
             return Err("inaccessible mod class");
         }
         Ok(index)
@@ -413,8 +423,7 @@ impl<'classes, 'code> Vm<'classes, 'code> {
     fn member_access(&self, caller: usize, target: usize, access: u16) -> Result<()> {
         if caller == target
             || access & 1 != 0
-            || (access & 2 == 0
-                && package(self.classes[caller].name) == package(self.classes[target].name))
+            || (access & 2 == 0 && self.same_package(caller, target))
         {
             Ok(())
         } else {
@@ -1049,22 +1058,73 @@ pub fn translate_classes(
     entrypoint: &str,
     namespace: &str,
 ) -> Result<Vec<Item>> {
-    if inputs.is_empty() || inputs.len() > ARCHIVE_CLASS_LIMIT {
+    translate_units(
+        &[ClassUnit {
+            classes: inputs,
+            dependencies: &[],
+        }],
+        entrypoint,
+        namespace,
+    )
+}
+
+/// One resolved code archive. Dependency indices must come from the host's
+/// validated plan, never from class bytecode. Unit zero owns the entrypoint.
+pub(crate) struct ClassUnit<'a> {
+    pub(crate) classes: &'a [(&'a str, &'a [u8])],
+    pub(crate) dependencies: &'a [usize],
+}
+
+/// Translate one root plus helper libraries, with the same aggregate limits
+/// as a single archive. Reject ambiguous ownership before any initialization.
+/// The delegation graph is never traversed recursively, even for cycles.
+pub(crate) fn translate_units(
+    units: &[ClassUnit<'_>],
+    entrypoint: &str,
+    namespace: &str,
+) -> Result<Vec<Item>> {
+    if units.is_empty() || units.len() > ARCHIVE_CLASS_LIMIT || units.len() > u16::BITS as usize {
         return Err("archive class limit");
     }
+    let mut delegates = Vec::with_capacity(units.len());
+    let mut count = 0;
+    for (id, unit) in units.iter().enumerate() {
+        if unit.classes.is_empty() || unit.classes.len() > ARCHIVE_CLASS_LIMIT - count {
+            return Err("archive class limit");
+        }
+        count += unit.classes.len();
+        if unit.dependencies.len() >= units.len() {
+            return Err("invalid class delegation");
+        }
+        let mut mask = 0u16;
+        for &dep in unit.dependencies {
+            if dep >= units.len() || dep == id || mask & (1u16 << dep) != 0 {
+                return Err("invalid class delegation");
+            }
+            mask |= 1u16 << dep;
+        }
+        delegates.push(mask);
+    }
     let mut total = 0usize;
-    let mut classes = Vec::with_capacity(inputs.len());
-    for &(name, bytes) in inputs {
-        total = total
-            .checked_add(bytes.len())
-            .ok_or("archive code size overflow")?;
-        if total > ARCHIVE_CODE_LIMIT {
-            return Err("archive code limit");
+    let mut classes = Vec::with_capacity(count);
+    let mut owners = Vec::with_capacity(count);
+    for (id, unit) in units.iter().enumerate() {
+        for &(name, bytes) in unit.classes {
+            total = total
+                .checked_add(bytes.len())
+                .ok_or("archive code size overflow")?;
+            if total > ARCHIVE_CODE_LIMIT {
+                return Err("archive code limit");
+            }
+            if classes.iter().any(|c: &Class<'_>| c.name == name) {
+                return Err("duplicate mod class");
+            }
+            if id != 0 && name == entrypoint {
+                return Err("entrypoint outside root");
+            }
+            classes.push(parse_class(bytes, name, name == entrypoint)?);
+            owners.push(id);
         }
-        if classes.iter().any(|c: &Class<'_>| c.name == name) {
-            return Err("duplicate mod class");
-        }
-        classes.push(parse_class(bytes, name, name == entrypoint)?);
     }
     let root = classes
         .iter()
@@ -1080,6 +1140,8 @@ pub fn translate_classes(
         .collect();
     let mut vm = Vm {
         classes: &classes,
+        owners,
+        delegates,
         namespace,
         states,
         items: Vec::new(),
@@ -1264,6 +1326,45 @@ mod tests {
         assert_eq!(
             translate_classes(&inputs, entry, namespace).unwrap(),
             expected
+        );
+        // Split the real javac fixture at the public factory boundary.
+        let split = |at, deps: &[usize], back: &[usize]| {
+            translate_units(
+                &[
+                    ClassUnit {
+                        classes: &inputs[..at],
+                        dependencies: deps,
+                    },
+                    ClassUnit {
+                        classes: &inputs[at..],
+                        dependencies: back,
+                    },
+                ],
+                entry,
+                namespace,
+            )
+        };
+        assert_eq!(split(2, &[1], &[]).unwrap(), expected);
+        assert_eq!(split(2, &[1], &[0]).unwrap(), expected);
+        assert_eq!(split(2, &[], &[0]), Err("undeclared class dependency"));
+        assert_eq!(split(1, &[1], &[]), Err("inaccessible mod class"));
+        assert_eq!(split(3, &[1], &[]), Err("inaccessible mod class"));
+        for deps in [&[0][..], &[usize::MAX], &[1, 1]] {
+            assert_eq!(split(2, deps, &[]), Err("invalid class delegation"));
+        }
+        let misplaced = [
+            ClassUnit {
+                classes: &inputs[2..],
+                dependencies: &[1],
+            },
+            ClassUnit {
+                classes: &inputs[..2],
+                dependencies: &[],
+            },
+        ];
+        assert_eq!(
+            translate_units(&misplaced, entry, namespace),
+            Err("entrypoint outside root")
         );
         // ZIP/class enumeration order must not influence JVM-style initialization order.
         let mut reversed = inputs.clone();
@@ -1686,6 +1787,38 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_ambiguous_ownership_and_invalid_plans() {
+        let entry = "bridgeprobe/Probe";
+        let classes = [(entry, PROBE_CLASS)];
+        let run = |units: &[ClassUnit<'_>]| translate_units(units, entry, "jar_probe");
+        let unit = |dependencies: &'static [usize]| ClassUnit {
+            classes: &classes,
+            dependencies,
+        };
+        assert_eq!(run(&[]), Err("archive class limit"));
+        assert_eq!(run(&[unit(&[1]), unit(&[])]), Err("duplicate mod class"));
+        assert_eq!(
+            run(&[unit(&[1, 1]), unit(&[]), unit(&[])]),
+            Err("invalid class delegation")
+        );
+        assert_eq!(
+            run(&[unit(&[usize::MAX]), unit(&[])]),
+            Err("invalid class delegation")
+        );
+        let full = [(entry, PROBE_CLASS); ARCHIVE_CLASS_LIMIT];
+        assert_eq!(
+            run(&[
+                unit(&[]),
+                ClassUnit {
+                    classes: &full,
+                    dependencies: &[]
+                }
+            ]),
+            Err("archive class limit")
+        );
     }
 
     #[test]
