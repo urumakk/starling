@@ -372,7 +372,7 @@ struct Vm<'classes, 'code> {
 fn package(class: &str) -> &str {
     class.rsplit_once('/').map_or("", |(p, _)| p)
 }
-fn class_name_ok(class: &str) -> bool {
+pub(crate) fn class_name_ok(class: &str) -> bool {
     !class.is_empty()
         && class.len() <= 256
         && class.split('/').all(|n| {
@@ -1178,8 +1178,21 @@ pub(crate) const PROBE_CLASS: &[u8] = &[
 ];
 
 #[cfg(test)]
+pub(crate) fn probe_dir() -> std::path::PathBuf {
+    std::env::var_os("FABRIC_PROBE_CLASSES")
+        .filter(|dir| !dir.is_empty())
+        .expect("set FABRIC_PROBE_CLASSES to the output of tools/make_fabric_probe.py")
+        .into()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn probe_class(name: &str) -> Vec<u8> {
+        std::fs::read(probe_dir().join(format!("{name}.class"))).unwrap()
+    }
+
     fn private_member(bytes: &[u8], target: &str, field: bool) -> Vec<u8> {
         // Change only access flags in a valid javac fixture, to exercise linkage visibility.
         let mut r = Reader::new(bytes);
@@ -1210,20 +1223,15 @@ mod tests {
         panic!("missing fixture member {target}");
     }
     #[test]
+    #[ignore]
     fn multi_class_linking_and_initialization() {
-        let Ok(dir) = std::env::var("FABRIC_PROBE_CLASSES") else {
-            return;
-        };
-        let read = |name: &str| {
-            std::fs::read(std::path::Path::new(&dir).join(format!("{name}.class"))).unwrap()
-        };
         let names = [
             "bridgeprobe/MultiProbe",
             "bridgeprobe/ModItems",
             "bridgeprobe/factory/ItemFactory",
             "bridgeprobe/factory/Keys",
         ];
-        let code = names.map(read);
+        let code = names.map(probe_class);
         let inputs = names
             .iter()
             .zip(&code)
@@ -1274,7 +1282,7 @@ mod tests {
         assert!(translate_classes(&wrong, entry, namespace).is_err());
         wrong[1] = ("java/lang/ModItems", inputs[1].1);
         assert!(translate_classes(&wrong, entry, namespace).is_err());
-        let empty = read("bridgeprobe/EmptyUtility");
+        let empty = probe_class("bridgeprobe/EmptyUtility");
         let mut unused = inputs.clone();
         unused.push(("bridgeprobe/EmptyUtility", &empty));
         assert!(translate_classes(&unused, entry, namespace).is_err());
@@ -1321,7 +1329,7 @@ mod tests {
                 "bridgeprobe/MethodCycleB",
             ],
         ] {
-            let bytes = group.map(read);
+            let bytes = group.map(probe_class);
             let set = group
                 .iter()
                 .zip(&bytes)
@@ -1355,14 +1363,9 @@ mod tests {
         }
     }
     #[test]
+    #[ignore]
     fn helper_fields_and_rejections() {
-        let Ok(dir) = std::env::var("FABRIC_PROBE_CLASSES") else {
-            return;
-        };
-        let bytes = |name: &str| {
-            std::fs::read(std::path::Path::new(&dir).join(format!("{name}.class"))).unwrap()
-        };
-        let good = bytes("HelperProbe");
+        let good = probe_class("HelperProbe");
         assert_eq!(
             translate(&good, "bridgeprobe/HelperProbe", "jar_helper_probe").unwrap(),
             vec![
@@ -1396,7 +1399,7 @@ mod tests {
         ] {
             assert!(
                 translate(
-                    &bytes(name),
+                    &probe_class(name),
                     &format!("bridgeprobe/{name}"),
                     "jar_helper_probe"
                 )
@@ -1472,13 +1475,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
     fn explicit_rarity_and_registration_order() {
-        let Ok(dir) = std::env::var("FABRIC_PROBE_CLASSES") else {
-            return;
-        };
         let evaluate = |name: &str| {
-            let bytes =
-                std::fs::read(std::path::Path::new(&dir).join(format!("{name}.class"))).unwrap();
+            let bytes = probe_class(name);
             translate(&bytes, &format!("bridgeprobe/{name}"), "jar_rarity")
         };
         let expected = |rarity| {
@@ -1524,13 +1524,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
     fn derived_item_identifiers() {
-        let Ok(dir) = std::env::var("FABRIC_PROBE_CLASSES") else {
-            return;
-        };
         let evaluate = |name: &str| {
-            let bytes =
-                std::fs::read(std::path::Path::new(&dir).join(format!("{name}.class"))).unwrap();
+            let bytes = probe_class(name);
             translate(&bytes, &format!("bridgeprobe/{name}"), "jar_ids")
         };
         let items = evaluate("DerivedProbe").unwrap();
@@ -1673,8 +1670,26 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn rejects_invalid_generated_classes() {
+        for name in [
+            "Foreign",
+            "BadStack",
+            "Unsupported",
+            "Duplicate",
+            "Constructor",
+            "Fields",
+        ] {
+            let bytes = probe_class(name);
+            assert!(
+                translate(&bytes, &format!("bridgeprobe/{name}"), "jar_probe").is_err(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn translated_fixture_and_negative_cases() {
-        // Run the fixture generator first; no proprietary libraries or classes required.
         let good = PROBE_CLASS;
         assert_eq!(
             translate(good, "bridgeprobe/Probe", "jar_probe").unwrap(),
@@ -1691,24 +1706,6 @@ mod tests {
                 }
             ]
         );
-        if let Ok(dir) = std::env::var("FABRIC_PROBE_CLASSES") {
-            let bytes = |name: &str| {
-                std::fs::read(std::path::Path::new(&dir).join(format!("{name}.class"))).unwrap()
-            };
-            for name in [
-                "Foreign",
-                "BadStack",
-                "Unsupported",
-                "Duplicate",
-                "Constructor",
-                "Fields",
-            ] {
-                assert!(
-                    translate(&bytes(name), &format!("bridgeprobe/{name}"), "jar_probe").is_err(),
-                    "{name}"
-                );
-            }
-        }
         assert!(translate(good, "bridgeprobe/Other", "jar_probe").is_err());
         assert!(translate(good, "bridgeprobe/Probe", "foreign").is_err());
         for n in 0..good.len() {

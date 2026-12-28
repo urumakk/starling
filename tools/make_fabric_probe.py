@@ -201,6 +201,8 @@ def rarity_fixtures():
         registration("rare_shard", ".rarity(Rarity.RARE).setId(KEY).stacksTo(16)"),
         registration("epic_shard", ".stacksTo(16).rarity(Rarity.EPIC).setId(KEY)"),
     )
+    # A separate namespace lets both Android probes coexist in the import cache.
+    sources["BatchProbe"] = sources["RarityProbe"].replace('"jar_rarity"', '"jar_batch"')
     return sources
 
 
@@ -268,10 +270,19 @@ def build(out):
             dst.parent.mkdir(parents=True,exist_ok=True)
             dst.write_bytes((temp/"classes"/classpath).read_bytes())
     def package(namespace, cls, filename, entries, classes=None):
-        manifest={"schemaVersion":1,"id":namespace,"version":"1.0.0","name":{"Probe":"JAR Bridge Probe","RarityProbe":"JAR Rarity Probe","DerivedProbe":"JAR Identifier Probe","HelperProbe":"JAR Helper Probe","MultiProbe":"JAR Multi-Class Probe"}[cls],
+        manifest={"schemaVersion":1,"id":namespace,"version":"1.0.0","name":{"Probe":"JAR Bridge Probe","RarityProbe":"JAR Rarity Probe","BatchProbe":"JAR Batch Probe","DerivedProbe":"JAR Identifier Probe","HelperProbe":"JAR Helper Probe","MultiProbe":"JAR Multi-Class Probe"}[cls],
                   "environment":"*","entrypoints":{"main":[f"bridgeprobe.{cls}"]},"depends":{"fabricloader":"*","minecraft":"26.3"}}
+        if cls == "BatchProbe":
+            manifest.update(mixins=[], jars=[], languageAdapters={})
+            manifest["entrypoints"] = {
+                "main": [{"adapter": "default", "value": f"bridgeprobe.{cls}"}],
+                "client": [],
+            }
         with zipfile.ZipFile(out/filename,"w",zipfile.ZIP_DEFLATED) as jar:
             jar.writestr("fabric.mod.json",json_bytes(manifest))
+            if cls == "BatchProbe":
+                commands = "".join(f"give @s {namespace}:{path} 17\n" for path, *_ in entries)
+                jar.writestr(f"data/{namespace}/function/teste.mcfunction", commands)
             if classes is None:
                 jar.write(out/(cls+".class"),f"bridgeprobe/{cls}.class")
             else:
@@ -289,13 +300,15 @@ def build(out):
     package("jar_probe","Probe","Jar-Bridge-Probe-1.0.0.jar",entries)
     package("jar_ids","DerivedProbe","Jar-Identifier-Probe-1.0.0.jar",
             entries+[("jade_chip",(41,190,115),"Jade Chip","Fragmento de jade")])
-    package("jar_rarity", "RarityProbe", "Jar-Rarity-Probe-1.0.0.jar", [
+    shards = [
         ("plain_shard", (165, 165, 165), "Plain Shard", "Fragmento sem raridade"),
         ("common_shard", (210, 210, 210), "Common Shard", "Fragmento comum"),
         ("shard", (245, 205, 55), "Uncommon Shard", "Fragmento incomum"),
         ("rare_shard", (60, 200, 230), "Rare Shard", "Fragmento raro"),
         ("epic_shard", (180, 70, 205), "Epic Shard", "Fragmento épico"),
-    ])
+    ]
+    package("jar_rarity", "RarityProbe", "Jar-Rarity-Probe-1.0.0.jar", shards)
+    package("jar_batch", "BatchProbe", "Jar-Batch-Probe-1.0.0.jar", shards)
     package("jar_helper_probe","HelperProbe","Jar-Helper-Probe-1.0.0.jar",
             entries+[("jade_chip",(41,190,115),"Jade Chip","Fragmento de jade")])
     package("jar_multi_probe","MultiProbe","Jar-MultiClass-Probe-1.0.0.jar",

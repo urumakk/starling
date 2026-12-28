@@ -186,7 +186,26 @@ jobs:
           for apk in "$RUNNER_TEMP"/native/starling-*.apk; do
             cp "$apk" "target/android/$(basename "${apk%.apk}")-$(echo $MODS | tr ' ' '-').apk"
           done
+      # Phone testers can download the exact preview directly. Other builds keep their ZIP layout.
+      - name: Verify the pull request preview and record its signing certificate
+        if: github.event_name == 'pull_request'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ABI: ${{ matrix.abi }}
+        run: |
+          apk="$RUNNER_TEMP/Starling-Preview-${HEAD_SHA:0:7}-$ABI.apk"
+          cp target/android/starling-*.apk "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$apk"
+          sha256sum "$apk"
+          echo "PREVIEW_APK=$apk" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'pull_request'
+        with:
+          path: ${{ env.PREVIEW_APK }}
+          archive: false
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
         with:
           name: starling-apk-${{ matrix.abi }}
           path: target/android/starling-*.apk

@@ -37,8 +37,18 @@ Run from repository root (JDK 21 or later, Python 3, Rust):
 ```sh
 python tools/make_fabric_probe.py /tmp/fabric-probe
 rustc --edition 2024 --test crates/sunrise-client/src/fabric_item_bridge.rs -o /tmp/fabric-item-tests
-FABRIC_PROBE_CLASSES=/tmp/fabric-probe /tmp/fabric-item-tests
+FABRIC_PROBE_CLASSES=/tmp/fabric-probe /tmp/fabric-item-tests --include-ignored
 ```
+The regular Rust suite reports tests that depend on generated inputs as ignored. The
+standalone command above includes those cases. To run the full set of generated
+fixtures (including the client importer), use the same directory and the repository's
+exact-test runner. It requires one passing test per selection and fails on missing input.
+
+```sh
+FABRIC_PROBE_CLASSES=/tmp/fabric-probe python3 tools/ci/ignored_tests.py \
+  --needs FABRIC_PROBE_CLASSES --one-process-each
+```
+
 The synthetic test jar is compiled against minimal original signature stubs, which are not packed
 in the jar. It is not a claim of verified compatibility with a real Minecraft installation.
 The Android test uses its own original pixel textures and name strings.
@@ -120,7 +130,7 @@ writer and reader on desktop, run from the repository root with the same fixture
 ```sh
 test -s /tmp/fabric-probe/RarityProbe.class && \
   FABRIC_PROBE_CLASSES=/tmp/fabric-probe cargo test --locked -p sunrise-client-lib \
-  --no-default-features --lib import::tests::fabric_layer_
+  --no-default-features --lib import::tests::fabric_layer_ -- --include-ignored
 ```
 
 For a later device check, import `Jar-Rarity-Probe-1.0.0.jar` into a build with this
@@ -129,3 +139,22 @@ change. Enable only its generated content in a disposable world. Give the player
 names of `jar_rarity:plain_shard` (inherited), `common_shard` (common), `shard`
 (uncommon), `rare_shard` (rare) and `epic_shard` (epic) in that namespace.
 Each should split into 16 and 1. Check the totals again after reloading.
+
+## Fabric class entrypoints and the Android batch probe
+
+The plain-item path accepts one active `main` class. It may be a dotted class name or
+a [Fabric entrypoint object](https://wiki.fabricmc.net/documentation:fabric_mod_json_spec)
+with a string `value` and an omitted or explicit `"default"` adapter. Empty entrypoint
+lists, `mixins: []`, `jars: []` and `languageAdapters: {}` do not add code. Other
+active entrypoints, member references, custom adapters, mixins, access wideners,
+external dependencies and nested JARs still block item translation. A refusal names
+the first unsupported feature, including when the JAR has no resources to keep.
+
+Use the APK and `Jar-Batch-Probe-1.0.0.jar` from the same pull request revision.
+The latter uses the object form with its own namespace. Expect **5 plain items
+translated**. In a disposable world with commands enabled, activate only this probe.
+Leave ten slots free and run `/function jar_batch:teste` once. It gives 17 of each of
+`plain_shard`, `common_shard`, `shard`, `rare_shard` and `epic_shard`. Expect white,
+white, yellow, aqua and light purple names, respectively. Each item should occupy
+16 + 1. Save and reopen without repeating the command. Recheck counts and names.
+If the function is unknown, record that separately from the import result.

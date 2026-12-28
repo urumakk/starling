@@ -27,7 +27,7 @@ env:
   SUNRISE_TELEMETRY_URL: "off"
 jobs:
   jar_bridge:
-    if: github.event_name == 'workflow_dispatch' && inputs.jar_bridge_only
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.jar_bridge_only)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -50,7 +50,7 @@ jobs:
         run: |
           python3 tools/make_fabric_probe.py "$RUNNER_TEMP/fabric-probe"
           rustc --edition 2024 --test crates/sunrise-client/src/fabric_item_bridge.rs -o "$RUNNER_TEMP/fabric-item-tests"
-          FABRIC_PROBE_CLASSES="$RUNNER_TEMP/fabric-probe" "$RUNNER_TEMP/fabric-item-tests"
+          FABRIC_PROBE_CLASSES="$RUNNER_TEMP/fabric-probe" "$RUNNER_TEMP/fabric-item-tests" --include-ignored
   # Two jobs, which build different things (clippy's checks, and the tests' builds) and so share no build output: side
   # by side a run takes the longer of them, about half of the one job's 43-47 minutes it was. Sunrise kept one job for
   # its organisation's shared runner pool; starling-client's holds 20 at once with Compile's builds.
@@ -186,6 +186,26 @@ jobs:
           # at once lost the hosted runner, 27/11).
           RUST_TEST_THREADS=2 cargo +stable test --workspace --lib --bins --tests --no-fail-fast
           cargo +stable test --workspace --doc
+      - uses: actions/setup-java@v4
+        if: steps.rust.outputs.required != 'false'
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Test the Fabric bridge and importer with generated Java classes
+        if: steps.rust.outputs.required != 'false'
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          FABRIC_PROBE_CLASSES: ${{ runner.temp }}/fabric-probe
+        run: |
+          python3 tools/make_fabric_probe.py "$FABRIC_PROBE_CLASSES"
+          python3 tools/ci/ignored_tests.py --needs FABRIC_PROBE_CLASSES --one-process-each
+          sha256sum "$FABRIC_PROBE_CLASSES/Jar-Batch-Probe-1.0.0.jar"
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'pull_request' && steps.rust.outputs.required != 'false'
+        with:
+          path: ${{ runner.temp }}/fabric-probe/Jar-Batch-Probe-1.0.0.jar
+          archive: false
+          if-no-files-found: error
       # After the workspace is built: the audit reads sunrise-mod-vocab's generated signatures
       # from the build output, and refuses to pass without them.
       - name: Check generated mod API signatures

@@ -203,6 +203,108 @@ fn fabric_code_summary(meta: &serde_json::Value, names: &[String]) -> String {
     )
 }
 
+/// Accept only a single main class with Fabric's built-in Java adapter.
+/// Empty declarations carry no code. Malformed or active integrations are rejected
+/// before reading any class, including JARs undeclared in the manifest.
+fn fabric_item_entrypoint(
+    meta: &serde_json::Value,
+    names: &[String],
+    id: &str,
+) -> Result<String, &'static str> {
+    if matches!(id, "minecraft" | "c" | "sunrise") {
+        return Err("reserved item namespace");
+    }
+    if meta
+        .get("environment")
+        .is_some_and(|x| x.as_str() != Some("*"))
+    {
+        return Err("unsupported Fabric environment");
+    }
+    for (field, reason) in [("mixins", "unsupported mixins"), ("jars", "nested JAR")] {
+        if meta
+            .get(field)
+            .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+        {
+            return Err(reason);
+        }
+    }
+    if meta.get("accessWidener").is_some() {
+        return Err("unsupported access widener");
+    }
+    if meta
+        .get("languageAdapters")
+        .is_some_and(|v| !v.as_object().is_some_and(|map| map.is_empty()))
+    {
+        return Err("unsupported language adapters");
+    }
+    if let Some(depends) = meta.get("depends") {
+        let deps = depends.as_object().ok_or("invalid Fabric dependencies")?;
+        if deps
+            .keys()
+            .any(|k| !matches!(k.as_str(), "fabricloader" | "minecraft" | "java"))
+        {
+            return Err("unsupported Fabric dependency");
+        }
+    }
+    let content = format!("data/{id}/sunrise/");
+    for name in names {
+        if name.ends_with(".jar") {
+            return Err("nested JAR");
+        }
+        if name.starts_with("META-INF/services/") {
+            return Err("unsupported Java services");
+        }
+        if name.starts_with(&content) {
+            return Err("conflicting Sunrise content");
+        }
+    }
+    let groups = meta["entrypoints"].as_object().ok_or("no entrypoint")?;
+    let main = groups
+        .get("main")
+        .and_then(|v| v.as_array())
+        .ok_or("no main entrypoint")?;
+    if main.is_empty() {
+        return Err("no main entrypoint");
+    }
+    if main.len() != 1
+        || groups
+            .iter()
+            .any(|(k, v)| k != "main" && !v.as_array().is_some_and(Vec::is_empty))
+    {
+        return Err("multiple entrypoints");
+    }
+    let class = match &main[0] {
+        serde_json::Value::String(name) => name.as_str(),
+        serde_json::Value::Object(entry) => {
+            if entry
+                .keys()
+                .any(|k| !matches!(k.as_str(), "adapter" | "value"))
+            {
+                return Err("unsupported entrypoint options");
+            }
+            if entry
+                .get("adapter")
+                .is_some_and(|v| v.as_str() != Some("default"))
+            {
+                return Err("unsupported entrypoint adapter");
+            }
+            entry
+                .get("value")
+                .and_then(|v| v.as_str())
+                .ok_or("invalid entrypoint value")?
+        }
+        _ => return Err("nonstandard entrypoint"),
+    };
+    if class.len() > 256 || class.contains('/') {
+        return Err("invalid entrypoint name");
+    }
+    let class = class.replace('.', "/");
+    if !fabric_item_bridge::class_name_ok(&class) {
+        return Err("invalid entrypoint name");
+    }
+    Ok(class)
+}
+
 /// Recognize a deliberately small, all-or-nothing subset of Fabric entrypoints.
 fn translate_fabric_items<R: io::Read + io::Seek>(
     archive: &mut zip::ZipArchive<R>,
@@ -211,57 +313,17 @@ fn translate_fabric_items<R: io::Read + io::Seek>(
     id: &str,
 ) -> Result<Vec<fabric_item_bridge::Item>, &'static str> {
     use std::io::Read;
-    if matches!(id, "minecraft" | "c" | "sunrise")
-        || meta
-            .get("environment")
-            .is_some_and(|x| x.as_str() != Some("*"))
-        || ["mixins", "accessWidener", "jars", "languageAdapters"]
-            .iter()
-            .any(|k| meta.get(*k).is_some())
-        || meta.get("depends").is_some_and(|x| {
-            x.as_object().is_none_or(|m| {
-                m.keys()
-                    .any(|k| !matches!(k.as_str(), "fabricloader" | "minecraft" | "java"))
-            })
-        })
-        || names.iter().any(|n| {
-            n.ends_with(".jar")
-                || n.starts_with("META-INF/services/")
-                || n.starts_with(&format!("data/{id}/sunrise/"))
-        })
-    {
-        return Err("unsupported Fabric integration or dependency");
-    }
-    let groups = meta["entrypoints"].as_object().ok_or("no entrypoint")?;
-    let main = groups
-        .get("main")
-        .and_then(|v| v.as_array())
-        .ok_or("no main entrypoint")?;
-    if groups.len() != 1 || main.len() != 1 {
-        return Err("multiple entrypoints");
-    }
-    let class = main[0].as_str().ok_or("nonstandard entrypoint")?;
-    if class.len() > 256
-        || class.split('.').any(|segment| {
-            segment.is_empty()
-                || !segment
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
-        })
-    {
-        return Err("invalid entrypoint name");
-    }
-    let class = class.replace('.', "/");
+    let class = fabric_item_entrypoint(meta, names, id)?;
     let class_file = format!("{class}.class");
     let class_entries = names
         .iter()
         .filter(|n| n.ends_with(".class"))
         .collect::<Vec<_>>();
-    if class_entries.is_empty()
-        || class_entries.len() > fabric_item_bridge::ARCHIVE_CLASS_LIMIT
-        || !names.contains(&class_file)
-    {
-        return Err("missing entrypoint or too many classes");
+    if class_entries.len() > fabric_item_bridge::ARCHIVE_CLASS_LIMIT {
+        return Err("archive class limit");
+    }
+    if !names.contains(&class_file) {
+        return Err("missing entrypoint class");
     }
     let mut total = 0usize;
     let mut classes = Vec::with_capacity(class_entries.len());
@@ -652,9 +714,11 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
         && version == "2.1.1"
         && fingerprint
             == "dae44e5c41e8f50342da068a8ff913761012ad0bbfaf9994a8c9dcd15f6feebeef9ae10a6d8274f94eb32e56777656d546fc3d5d9d2e86d4f9fe433ca114f1e0";
-    if resources == 0 && preset.is_none() && !stackable && translation.is_err() {
+    if resources == 0 && preset.is_none() && !stackable
+        && let Err(reason) = &translation
+    {
         return Err(io::Error::other(format!(
-            "{id}: no assets/data; {code_summary}. Java and Mixins need a port."
+            "{id}: no assets/data; {code_summary}. Not translated: {reason}."
         )));
     }
 
@@ -1428,6 +1492,118 @@ mod tests {
     }
 
     #[test]
+    fn fabric_entrypoint_rejects_active_or_malformed_integrations() {
+        use serde_json::json;
+        let base = json!({"entrypoints": {"main": ["bridgeprobe.Probe"]}});
+        let check = |meta, names: &[String]| fabric_item_entrypoint(&meta, names, "jar_probe");
+        for (key, value, reason) in [
+            ("mixins", json!(["mod.json"]), "unsupported mixins"),
+            ("mixins", json!({}), "unsupported mixins"),
+            ("jars", json!([{"file": "x.jar"}]), "nested JAR"),
+            ("jars", json!(null), "nested JAR"),
+            (
+                "accessWidener",
+                json!("example.accesswidener"),
+                "unsupported access widener",
+            ),
+            (
+                "languageAdapters",
+                json!({"kotlin": "custom.Adapter"}),
+                "unsupported language adapters",
+            ),
+            (
+                "languageAdapters",
+                json!([]),
+                "unsupported language adapters",
+            ),
+            (
+                "depends",
+                json!({"external-mod": "*"}),
+                "unsupported Fabric dependency",
+            ),
+            (
+                "environment",
+                json!("client"),
+                "unsupported Fabric environment",
+            ),
+        ] {
+            let mut meta = base.clone();
+            meta[key] = value;
+            assert_eq!(check(meta, &[]), Err(reason), "{key}");
+        }
+        for (name, reason) in [
+            ("undeclared.jar", "nested JAR"),
+            ("META-INF/services/Example", "unsupported Java services"),
+            (
+                "data/jar_probe/sunrise/item/x.json",
+                "conflicting Sunrise content",
+            ),
+        ] {
+            assert_eq!(check(base.clone(), &[name.to_owned()]), Err(reason));
+        }
+        for entry in [
+            json!({"value": "bridgeprobe.Probe", "adapter": "kotlin"}),
+            json!({"value": "bridgeprobe.Probe", "adapter": null}),
+            json!({"value": "bridgeprobe.Probe", "extra": true}),
+            json!({"value": "bridgeprobe.Probe::register"}),
+            json!({"value": "bridgeprobe/Probe"}),
+            json!({"value": "java.lang.Object"}),
+            json!({"value": 123}),
+            json!({"adapter": "default"}),
+        ] {
+            let meta = json!({"entrypoints": {"main": [entry]}});
+            assert!(check(meta, &[]).is_err(), "{entry}");
+        }
+        for other in [json!(["Other"]), json!(null)] {
+            let mut meta = base.clone();
+            meta["entrypoints"]["client"] = other;
+            assert_eq!(check(meta, &[]), Err("multiple entrypoints"));
+        }
+    }
+
+    #[test]
+    fn fabric_layer_checks_the_adapter_before_translating_any_item() {
+        use serde_json::json;
+        let name = "bridgeprobe.Probe";
+        let model = br#"{"model":{"type":"minecraft:model","model":"minecraft:item/stick"}}"#;
+        for (entry, accepted) in [
+            (json!({"value": name}), true),
+            (json!({"adapter": "default", "value": name}), true),
+            (json!({"adapter": "other", "value": name}), false),
+        ] {
+            let dir = scratch("fabric-adapter");
+            let jar = dir.join("probe.jar");
+            let meta = json!({
+                "schemaVersion": 1, "id": "jar_probe", "version": "1.0",
+                "entrypoints": {"main": [entry], "client": []},
+                "mixins": [], "jars": [], "languageAdapters": {}
+            });
+            zip_of(
+                &jar,
+                &[
+                    ("fabric.mod.json", meta.to_string().as_bytes()),
+                    ("bridgeprobe/Probe.class", fabric_item_bridge::PROBE_CLASS),
+                    ("assets/jar_probe/items/cobalt_chip.json", model),
+                    ("assets/jar_probe/items/amber_chip.json", model),
+                ],
+            );
+            let result = fabric_layer(&jar, &dir).unwrap();
+            let path = result.path.unwrap();
+            let package = sunrise_mod_package::Package::read(&path).unwrap();
+            let content =
+                sunrise_mod_package::content::Content::read(&path, &package.manifest).unwrap();
+            if accepted {
+                assert_eq!(content.items.len(), 2, "{}", result.message);
+                assert!(result.message.contains("2 plain items translated"));
+            } else {
+                assert!(content.items.is_empty());
+                assert!(result.message.contains("unsupported entrypoint adapter"));
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn fabric_layer_writes_translated_items() {
         let dir = scratch("fabric-items");
         let jar = dir.join("probe.jar");
@@ -1469,13 +1645,38 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
     fn fabric_layer_preserves_explicit_rarity() {
+        check_rarity_probe("Jar-Rarity-Probe-1.0.0.jar", "jar_rarity");
+    }
+
+    #[test]
+    #[ignore]
+    fn fabric_layer_imports_batch_probe_with_give_function() {
+        use std::io::Read;
+        let jar = check_rarity_probe("Jar-Batch-Probe-1.0.0.jar", "jar_batch");
+        let mut zip = zip::ZipArchive::new(File::open(jar).unwrap()).unwrap();
+        let mut commands = String::new();
+        zip.by_name("data/jar_batch/function/teste.mcfunction")
+            .unwrap()
+            .read_to_string(&mut commands)
+            .unwrap();
+        assert_eq!(
+            commands.lines().collect::<Vec<_>>(),
+            [
+                "give @s jar_batch:plain_shard 17",
+                "give @s jar_batch:common_shard 17",
+                "give @s jar_batch:shard 17",
+                "give @s jar_batch:rare_shard 17",
+                "give @s jar_batch:epic_shard 17",
+            ]
+        );
+    }
+
+    fn check_rarity_probe(filename: &str, namespace: &str) -> PathBuf {
         use sunrise_mod_package::content::{Content, Rarity};
-        let Some(probes) = std::env::var_os("FABRIC_PROBE_CLASSES") else {
-            return;
-        };
-        let dir = scratch("fabric-rarity");
-        let jar = Path::new(&probes).join("Jar-Rarity-Probe-1.0.0.jar");
+        let dir = scratch(namespace);
+        let jar = fabric_item_bridge::probe_dir().join(filename);
         let result = fabric_layer(&jar, &dir).unwrap();
         assert!(
             result.message.contains("5 plain items translated"),
@@ -1495,29 +1696,28 @@ mod tests {
         ];
         assert_eq!(content.items.len(), expected.len());
         for (name, rarity) in expected {
-            let id = format!("jar_rarity:{name}");
+            let id = format!("{namespace}:{name}");
             let item = content.items.iter().find(|i| i.id == id).unwrap();
             assert_eq!(item.max_stack_size, Some(16), "{name}");
             assert_eq!(item.rarity, rarity, "{name}");
             // None also deserializes from null. Require the key to be absent.
             let file = zip
-                .by_name(&format!("data/jar_rarity/sunrise/item/{name}.json"))
+                .by_name(&format!("data/{namespace}/sunrise/item/{name}.json"))
                 .unwrap();
             let fields: serde_json::Value = serde_json::from_reader(file).unwrap();
             assert_eq!(fields.get("rarity").is_some(), rarity.is_some(), "{name}");
         }
         drop(zip);
         fs::remove_dir_all(dir).unwrap();
+        jar
     }
 
     #[test]
+    #[ignore]
     fn fabric_layer_drops_all_items_on_second_rarity_error() {
-        let Some(probes) = std::env::var_os("FABRIC_PROBE_CLASSES") else {
-            return;
-        };
         let dir = scratch("fabric-rarity-invalid");
         let jar = dir.join("invalid.jar");
-        let class = fs::read(Path::new(&probes).join("InvalidSecond.class")).unwrap();
+        let class = fs::read(fabric_item_bridge::probe_dir().join("InvalidSecond.class")).unwrap();
         let meta = br#"{"schemaVersion":1,"id":"jar_rarity","version":"1.0","entrypoints":{"main":["bridgeprobe.InvalidSecond"]}}"#;
         let model = br#"{"model":{"type":"minecraft:model","model":"minecraft:item/stick"}}"#;
         zip_of(
@@ -1548,12 +1748,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
     fn fabric_layer_imports_multi_class_probe() {
-        // Reuse the generated javac fixture (tools/make_fabric_probe.py).
-        let Ok(probe_dir) = std::env::var("FABRIC_PROBE_CLASSES") else {
-            return;
-        };
-        let jar = Path::new(&probe_dir).join("Jar-MultiClass-Probe-1.0.0.jar");
+        let jar = fabric_item_bridge::probe_dir().join("Jar-MultiClass-Probe-1.0.0.jar");
         let dir = scratch("fabric-multiclass");
         let places = Places {
             game: dir.clone(),
@@ -1598,7 +1795,8 @@ mod tests {
             resources: dir.join("resources"),
         };
         zip_of(&jar, &[("fabric.mod.json", meta), ("Demo.class", b"test")]);
-        assert!(install(&jar, "test.jar", &places).is_err());
+        let error = install(&jar, "test.jar", &places).unwrap_err();
+        assert!(error.contains("Not translated: no entrypoint"), "{error}");
         assert!(!dir.join("sunrise-mods").exists());
         zip_of(
             &jar,
