@@ -714,11 +714,13 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
         && version == "2.1.1"
         && fingerprint
             == "dae44e5c41e8f50342da068a8ff913761012ad0bbfaf9994a8c9dcd15f6feebeef9ae10a6d8274f94eb32e56777656d546fc3d5d9d2e86d4f9fe433ca114f1e0";
-    if resources == 0 && preset.is_none() && !stackable
+    if resources == 0
+        && preset.is_none()
+        && !stackable
         && let Err(reason) = &translation
     {
         return Err(io::Error::other(format!(
-            "{id}: no assets/data; {code_summary}. Not translated: {reason}."
+            "{id}: no assets/data. Not translated: {reason}. {code_summary}."
         )));
     }
 
@@ -886,7 +888,7 @@ capabilities = ["registries"]
                     items.len()
                 ),
                 Err(reason) => format!(
-                    "{id}: {recipe_summary}{resources} assets/data files only; {code_summary}. Not translated: {reason}. Options > Mods"
+                    "{id}: {resources} assets/data files only. Not translated: {reason}. {recipe_summary}{code_summary}. Options > Mods"
                 ),
             }
         },
