@@ -30,28 +30,9 @@ fn row(tag: Option<&Tag>, known: &dyn Fn(&str) -> bool) -> Hotbar {
     items.iter().take(SIZE).map(|t| stack(t, known)).collect()
 }
 
-/// `ItemStack.OPTIONAL_CODEC` of a saved stack: the count is lenient (1
-/// unless it is a number from 1 to 99), an item that is not registered is an
-/// error.
+/// Preserve saved counts even when the current world uses smaller stacks.
 fn stack(tag: &Tag, known: &dyn Fn(&str) -> bool) -> Option<ItemStack> {
-    let stack = save::item_from_nbt(tag)?;
-    if !known(&stack.item) {
-        return None;
-    }
-    let count = match tag.get("count") {
-        Some(Tag::Byte(n)) => i32::from(*n),
-        Some(Tag::Short(n)) => i32::from(*n),
-        Some(Tag::Int(n)) => *n,
-        _ => 1,
-    };
-    Some(ItemStack {
-        count: if (1..=99).contains(&count) {
-            count as u32
-        } else {
-            1
-        },
-        ..stack
-    })
+    save::item_from_nbt(tag).filter(|stack| known(&stack.item))
 }
 
 /// `HotbarManager.load` on the file's tag.
@@ -138,4 +119,24 @@ pub fn save(path: &Path, rows: &[Hotbar], items: &crate::items::Items) -> crate:
         ));
     }
     save::write_dat(path, Tag::compound(entries))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extended_toolbar_counts_survive_reload() {
+        let counts = [1, 64, 99, 100, 128, 255, 256, 512, 1024];
+        let entries = counts.map(|count| Tag::from(&ItemStack::new("minecraft:stone", count)));
+        let tag = Tag::compound([
+            ("DataVersion", Tag::Int(sunrise_world::DATA_VERSION)),
+            ("0", Tag::List(entries.to_vec())),
+        ]);
+        let rows = from_tag(tag.clone(), &|id| id == "minecraft:stone");
+        for (slot, count) in rows[0].iter().zip(counts) {
+            assert_eq!(slot.as_ref().unwrap().count, count);
+        }
+        assert!(from_tag(tag, &|_| false)[0].iter().all(Option::is_none));
+    }
 }

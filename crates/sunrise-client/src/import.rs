@@ -11,6 +11,8 @@ use std::thread::JoinHandle;
 
 #[path = "fabric_item_bridge.rs"]
 mod fabric_item_bridge;
+#[path = "fabric_nested.rs"]
+mod fabric_nested;
 
 /// Where files to import arrive.
 pub fn inbox_dir() -> PathBuf {
@@ -203,6 +205,108 @@ fn fabric_code_summary(meta: &serde_json::Value, names: &[String]) -> String {
     )
 }
 
+/// Accept only a single main class with Fabric's built-in Java adapter.
+/// Empty declarations carry no code. Malformed or active integrations are rejected
+/// before reading any class, including JARs undeclared in the manifest.
+fn fabric_item_entrypoint(
+    meta: &serde_json::Value,
+    names: &[String],
+    id: &str,
+) -> Result<String, &'static str> {
+    if matches!(id, "minecraft" | "c" | "sunrise") {
+        return Err("reserved item namespace");
+    }
+    if meta
+        .get("environment")
+        .is_some_and(|x| x.as_str() != Some("*"))
+    {
+        return Err("unsupported Fabric environment");
+    }
+    for (field, reason) in [("mixins", "unsupported mixins"), ("jars", "nested JAR")] {
+        if meta
+            .get(field)
+            .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+        {
+            return Err(reason);
+        }
+    }
+    if meta.get("accessWidener").is_some() {
+        return Err("unsupported access widener");
+    }
+    if meta
+        .get("languageAdapters")
+        .is_some_and(|v| !v.as_object().is_some_and(|map| map.is_empty()))
+    {
+        return Err("unsupported language adapters");
+    }
+    if let Some(depends) = meta.get("depends") {
+        let deps = depends.as_object().ok_or("invalid Fabric dependencies")?;
+        if deps
+            .keys()
+            .any(|k| !matches!(k.as_str(), "fabricloader" | "minecraft" | "java"))
+        {
+            return Err("unsupported Fabric dependency");
+        }
+    }
+    let content = format!("data/{id}/sunrise/");
+    for name in names {
+        if name.ends_with(".jar") {
+            return Err("nested JAR");
+        }
+        if name.starts_with("META-INF/services/") {
+            return Err("unsupported Java services");
+        }
+        if name.starts_with(&content) {
+            return Err("conflicting Sunrise content");
+        }
+    }
+    let groups = meta["entrypoints"].as_object().ok_or("no entrypoint")?;
+    let main = groups
+        .get("main")
+        .and_then(|v| v.as_array())
+        .ok_or("no main entrypoint")?;
+    if main.is_empty() {
+        return Err("no main entrypoint");
+    }
+    if main.len() != 1
+        || groups
+            .iter()
+            .any(|(k, v)| k != "main" && !v.as_array().is_some_and(Vec::is_empty))
+    {
+        return Err("multiple entrypoints");
+    }
+    let class = match &main[0] {
+        serde_json::Value::String(name) => name.as_str(),
+        serde_json::Value::Object(entry) => {
+            if entry
+                .keys()
+                .any(|k| !matches!(k.as_str(), "adapter" | "value"))
+            {
+                return Err("unsupported entrypoint options");
+            }
+            if entry
+                .get("adapter")
+                .is_some_and(|v| v.as_str() != Some("default"))
+            {
+                return Err("unsupported entrypoint adapter");
+            }
+            entry
+                .get("value")
+                .and_then(|v| v.as_str())
+                .ok_or("invalid entrypoint value")?
+        }
+        _ => return Err("nonstandard entrypoint"),
+    };
+    if class.len() > 256 || class.contains('/') {
+        return Err("invalid entrypoint name");
+    }
+    let class = class.replace('.', "/");
+    if !fabric_item_bridge::class_name_ok(&class) {
+        return Err("invalid entrypoint name");
+    }
+    Ok(class)
+}
+
 /// Recognize a deliberately small, all-or-nothing subset of Fabric entrypoints.
 fn translate_fabric_items<R: io::Read + io::Seek>(
     archive: &mut zip::ZipArchive<R>,
@@ -211,84 +315,7 @@ fn translate_fabric_items<R: io::Read + io::Seek>(
     id: &str,
 ) -> Result<Vec<fabric_item_bridge::Item>, &'static str> {
     use std::io::Read;
-    if matches!(id, "minecraft" | "c" | "sunrise")
-        || meta
-            .get("environment")
-            .is_some_and(|x| x.as_str() != Some("*"))
-        || ["mixins", "accessWidener", "jars", "languageAdapters"]
-            .iter()
-            .any(|k| meta.get(*k).is_some())
-        || meta.get("depends").is_some_and(|x| {
-            x.as_object().is_none_or(|m| {
-                m.keys()
-                    .any(|k| !matches!(k.as_str(), "fabricloader" | "minecraft" | "java"))
-            })
-        })
-        || names.iter().any(|n| {
-            n.ends_with(".jar")
-                || n.starts_with("META-INF/services/")
-                || n.starts_with(&format!("data/{id}/sunrise/"))
-        })
-    {
-        return Err("unsupported Fabric integration or dependency");
-    }
-    let groups = meta["entrypoints"].as_object().ok_or("no entrypoint")?;
-    let main = groups
-        .get("main")
-        .and_then(|v| v.as_array())
-        .ok_or("no main entrypoint")?;
-    if groups.len() != 1 || main.len() != 1 {
-        return Err("multiple entrypoints");
-    }
-    let class = main[0].as_str().ok_or("nonstandard entrypoint")?;
-    if class.len() > 256
-        || class.split('.').any(|segment| {
-            segment.is_empty()
-                || !segment
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
-        })
-    {
-        return Err("invalid entrypoint name");
-    }
-    let class = class.replace('.', "/");
-    let class_file = format!("{class}.class");
-    let class_entries = names
-        .iter()
-        .filter(|n| n.ends_with(".class"))
-        .collect::<Vec<_>>();
-    if class_entries.is_empty()
-        || class_entries.len() > fabric_item_bridge::ARCHIVE_CLASS_LIMIT
-        || !names.contains(&class_file)
-    {
-        return Err("missing entrypoint or too many classes");
-    }
-    let mut total = 0usize;
-    let mut classes = Vec::with_capacity(class_entries.len());
-    for entry in class_entries {
-        let name = entry.strip_suffix(".class").ok_or("invalid class path")?;
-        let remaining = fabric_item_bridge::ARCHIVE_CODE_LIMIT
-            .checked_sub(total)
-            .ok_or("archive code limit")?;
-        let limit = remaining.min(fabric_item_bridge::CLASS_LIMIT);
-        let mut bytes = Vec::new();
-        archive
-            .by_name(entry)
-            .map_err(|_| "missing class")?
-            .take((limit + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|_| "cannot read class")?;
-        if bytes.len() > limit {
-            return Err("archive or class code limit");
-        }
-        total += bytes.len();
-        classes.push((name, bytes));
-    }
-    let inputs = classes
-        .iter()
-        .map(|(name, bytes)| (*name, bytes.as_slice()))
-        .collect::<Vec<_>>();
-    let items = fabric_item_bridge::translate_classes(&inputs, &class, id)?;
+    let items = fabric_nested::translate(archive, meta, names, id)?;
     for item in &items {
         let path = format!("assets/{id}/items/{}.json", item.path);
         let mut model = Vec::new();
@@ -306,6 +333,265 @@ fn translate_fabric_items<R: io::Read + io::Seek>(
         }
     }
     Ok(items)
+}
+
+/// Only migrate the mod's own legacy recipes. Modern files always win.
+fn legacy_recipe_target(name: &str, id: &str) -> Option<String> {
+    if matches!(id, "minecraft" | "sunrise" | "c") {
+        return None;
+    }
+    let path = name
+        .strip_prefix("data/")?
+        .strip_prefix(id)?
+        .strip_prefix("/recipes/")?;
+    let stem = path.strip_suffix(".json")?;
+    if !recipe_path(stem) {
+        return None;
+    }
+    Some(format!("data/{id}/recipe/{path}"))
+}
+
+fn recipe_path(path: &str) -> bool {
+    path.len() <= 256
+        && path.split('/').all(|part| {
+            !part.is_empty()
+                && !part.ends_with('.')
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(&c))
+        })
+}
+
+/// Convert vanilla JSON only. Never discard conditions, components or custom serializers.
+fn convert_legacy_recipe(bytes: &[u8]) -> Option<Vec<u8>> {
+    use serde_json::Value;
+
+    fn valid(id: &str) -> bool {
+        let (ns, path) = id.split_once(':').unwrap_or(("minecraft", id));
+        !ns.contains('/') && recipe_path(ns) && recipe_path(path)
+    }
+    fn ingredient(v: &mut Value) -> Option<()> {
+        let obj = v.as_object()?;
+        if obj.len() != 1 {
+            return None;
+        }
+        let text = if let Some(item) = obj.get("item") {
+            let id = item.as_str()?;
+            valid(id).then(|| id.to_owned())?
+        } else {
+            let tag = obj.get("tag")?.as_str()?;
+            valid(tag).then(|| format!("#{tag}"))?
+        };
+        *v = Value::String(text);
+        Some(())
+    }
+
+    let mut value: Value = serde_json::from_slice(bytes).ok()?;
+    let obj = value.as_object_mut()?;
+    let kind = obj.get("type")?.as_str()?.strip_prefix("minecraft:")?;
+    let cooking = match kind {
+        "smelting" | "blasting" | "smoking" | "campfire_cooking" => true,
+        "crafting_shapeless" | "crafting_shaped" => false,
+        _ => return None,
+    };
+    let shaped = kind == "crafting_shaped";
+    for (field, v) in obj.iter() {
+        match field.as_str() {
+            "type" | "result" => (),
+            "group" if v.is_string() => (),
+            "category" => {
+                let category = v.as_str()?;
+                if !(category == "misc"
+                    || (cooking && matches!(category, "food" | "blocks"))
+                    || (!cooking && matches!(category, "building" | "redstone" | "equipment")))
+                {
+                    return None;
+                }
+            }
+            "ingredient" if cooking => (),
+            "experience" if cooking && v.as_f64().is_some_and(|x| (0.0..=1000.0).contains(&x)) => {}
+            "cookingtime" if cooking && v.as_u64().is_some_and(|t| (1..=72000).contains(&t)) => (),
+            "pattern" | "key" if shaped => (),
+            "ingredients" if !cooking && !shaped => (),
+            _ => return None,
+        }
+    }
+    if cooking {
+        ingredient(obj.get_mut("ingredient")?)?;
+    } else if shaped {
+        let rows = obj.get("pattern")?.as_array()?;
+        let width = rows.first()?.as_str()?.len();
+        if !(1..=3).contains(&width) || rows.len() > 3 {
+            return None;
+        }
+        let mut symbols = std::collections::BTreeSet::new();
+        for row in rows {
+            let row = row.as_str()?;
+            if row.len() != width || !row.is_ascii() {
+                return None;
+            }
+            symbols.extend(row.bytes().filter(|&c| c != b' '));
+        }
+        let keys = obj.get_mut("key")?.as_object_mut()?;
+        if keys.is_empty() || keys.len() != symbols.len() {
+            return None;
+        }
+        for (key, v) in keys {
+            if key.len() != 1 || !symbols.contains(&key.as_bytes()[0]) {
+                return None;
+            }
+            ingredient(v)?;
+        }
+    } else {
+        let items = obj.get_mut("ingredients")?.as_array_mut()?;
+        if !(1..=9).contains(&items.len()) {
+            return None;
+        }
+        for item in items {
+            ingredient(item)?;
+        }
+    }
+    let result = obj.get_mut("result")?;
+    if cooking {
+        let id = result.as_str()?;
+        if !valid(id) {
+            return None;
+        }
+        *result = serde_json::json!({"id": id});
+    } else {
+        let fields = result.as_object_mut()?;
+        let item = fields.remove("item")?;
+        if !valid(item.as_str()?)
+            || fields
+                .iter()
+                .any(|(k, v)| k != "count" || !v.as_u64().is_some_and(|n| (1..=64).contains(&n)))
+        {
+            return None;
+        }
+        fields.insert("id".into(), item);
+    }
+    serde_json::to_vec(&value).ok()
+}
+
+// Modrinth ICn1dVVw. The original class is never executed in the client.
+fn crouch_release(id: &str, version: &str, fingerprint: &str) -> bool {
+    id == "veinminer"
+        && version == "1.0.1+mc26.3"
+        && fingerprint
+            == "bb57c724cc7f7369a31afd887d2ef2e48d6298da12e12c8e05a30e1e99352117ef094f1f72e440c5d9892261d980345640eaa307ece7efbb272f8a85896e0161"
+}
+
+#[test]
+fn crouch_requires_exact_release() {
+    let sha = "bb57c724cc7f7369a31afd887d2ef2e48d6298da12e12c8e05a30e1e99352117ef094f1f72e440c5d9892261d980345640eaa307ece7efbb272f8a85896e0161";
+    assert!(crouch_release("veinminer", "1.0.1+mc26.3", sha));
+    assert!(!crouch_release(
+        "veinminer",
+        "1.0.1+mc26.3",
+        &"0".repeat(128)
+    ));
+    assert!(!crouch_release("veinminer", "2.14.1", sha));
+    assert!(!crouch_release("mr_ore_veinminer", "1.0.1+mc26.3", sha));
+}
+
+/// Identify a local behavior preset, not the publisher or the authenticity of the JAR.
+/// Only built-in behavior is enabled. No classes, assets or data from these JARs run.
+fn local_preset<R: io::Read + io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    meta: &serde_json::Value,
+    id: &str,
+    version: &str,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    use std::io::Read;
+
+    let (release, group, expected, bridge, title, detail) = match id {
+        "hotbarautofill" => (
+            "1.3.3",
+            "client",
+            Some("com.draconicvelum.hotbarautofill.HotbarAutoFillMod"),
+            "hotbar_fill_bridge",
+            "Hotbar Auto Fill (local subset)",
+            "Refill the last used item from the main inventory after an instant use.",
+        ),
+        "veinminer" => (
+            "2.14.1",
+            "main",
+            Some("de.miraculixx.veinminer.Veinminer"),
+            "vein_miner_bridge",
+            "VeinMiner (local subset)",
+            "Sneak with a suitable pickaxe to mine up to 16 connected identical ores.",
+        ),
+        "harvest_with_ease" => (
+            "9.4.0",
+            "main",
+            Some("it.crystalnest.harvest_with_ease.ModLoader"),
+            "harvest_ease_bridge",
+            "Harvest with ease (local subset)",
+            "Use empty hands on ripe wheat, carrots, potatoes, beetroots or nether wart.",
+        ),
+        // These two presets allow a relocated entrypoint matching the mod family.
+        "stimber" | "timber" => (
+            "2.1.0",
+            "main",
+            None,
+            "timber_bridge",
+            "Timber (local subset)",
+            "Sneak with an axe. Cuts straight trunks under natural leaves, up to 16 logs.",
+        ),
+        "simpleautotool" | "simple_autotool" | "simple_auto_tool" | "simple-auto-tool" => (
+            "1.1.0",
+            "client",
+            None,
+            "auto_tool_bridge",
+            "Simple AutoTool (local subset)",
+            "Select a suitable hotbar tool when mining. Sneak to keep manual control.",
+        ),
+        _ => return None,
+    };
+    let suffix = version.strip_prefix(release)?;
+    if !suffix.is_empty() && !suffix.starts_with(['+', '-']) {
+        return None;
+    }
+    let entrypoints = &meta["entrypoints"];
+    let entries = entrypoints[group].as_array().or_else(|| {
+        (bridge == "auto_tool_bridge" && entrypoints[group].is_null())
+            .then(|| entrypoints["main"].as_array())
+            .flatten()
+    })?;
+    let [entry] = entries.as_slice() else {
+        return None;
+    };
+    let class = entry.as_str().or_else(|| entry["value"].as_str())?;
+    if class.len() > 256
+        || !class.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+        })
+    {
+        return None;
+    }
+    if let Some(expected) = expected {
+        if class != expected {
+            return None;
+        }
+    } else {
+        let family = if bridge == "timber_bridge" {
+            "timber"
+        } else {
+            "autotool"
+        };
+        if !class.to_ascii_lowercase().replace('_', "").contains(family) {
+            return None;
+        }
+    }
+    let path = format!("{}.class", class.replace('.', "/"));
+    let mut header = [0u8; 8];
+    archive.by_name(&path).ok()?.read_exact(&mut header).ok()?;
+    header
+        .starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+        .then_some((bridge, title, detail))
 }
 
 /// Stage original Fabric resources for Sunrise. Never invoke a JVM or enable a mod.
@@ -335,6 +621,7 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
         .file_names()
         .filter_map(|n| n.ok().map(|n| n.into_owned()))
         .collect::<Vec<_>>();
+    let preset = local_preset(&mut archive, &meta, id, version);
     let code_summary = fabric_code_summary(&meta, &names);
     let mut total = 0u64;
     let mut resources = 0usize;
@@ -355,7 +642,7 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
             return Err(io::Error::other("Duplicate JAR entry"));
         }
         if !entry.is_dir() && (name.starts_with("assets/") || name.starts_with("data/")) {
-            if name.split('/').count() < 3
+            if (preset.is_none() && name.split('/').count() < 3)
                 || name.contains(['\\', ':'])
                 || name
                     .split('/')
@@ -367,16 +654,68 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
         }
     }
     let translation = translate_fabric_items(&mut archive, &meta, &names, id);
+    // Bound allocations and decompression even for misleading ZIP size fields.
+    let mut recipes = Vec::new();
+    let mut skipped = 0usize;
+    let mut budget = 4 * 1024 * 1024u64;
+    for name in &names {
+        let Some(target) = legacy_recipe_target(name, id) else {
+            continue;
+        };
+        if seen.contains(&target) {
+            continue;
+        }
+        if recipes.len() >= 256 || budget == 0 {
+            skipped += 1;
+            continue;
+        }
+        let limit = budget.min(64 * 1024);
+        let mut bytes = Vec::new();
+        archive
+            .by_name(name)
+            .map_err(io::Error::other)?
+            .take(limit + 1)
+            .read_to_end(&mut bytes)?;
+        budget = budget.saturating_sub(bytes.len() as u64);
+        if bytes.len() as u64 <= limit
+            && let Some(json) = convert_legacy_recipe(&bytes)
+        {
+            recipes.push((target, json));
+        } else {
+            skipped += 1;
+        }
+    }
+    let recipe_summary = if recipes.is_empty() && skipped == 0 {
+        String::new()
+    } else {
+        format!(
+            "Legacy recipes: {} converted, {skipped} skipped. ",
+            recipes.len()
+        )
+    };
     drop(archive);
     // The adapter is deliberately bound to the tested Fabric release, not its display name.
     let fingerprint = hash(path)?;
+    let preset = if crouch_release(id, version, &fingerprint) {
+        Some((
+            "vein_crouch_bridge",
+            "Vein Miner Crouch (native subset)",
+            "Sneak with a suitable pickaxe. Up to 64 identical vanilla ores including diagonals. Disable the other VeinMiner preset.",
+        ))
+    } else {
+        preset
+    };
     let stackable = id == "stackable"
         && version == "2.1.1"
         && fingerprint
             == "dae44e5c41e8f50342da068a8ff913761012ad0bbfaf9994a8c9dcd15f6feebeef9ae10a6d8274f94eb32e56777656d546fc3d5d9d2e86d4f9fe433ca114f1e0";
-    if resources == 0 && !stackable && translation.is_err() {
+    if resources == 0
+        && preset.is_none()
+        && !stackable
+        && let Err(reason) = &translation
+    {
         return Err(io::Error::other(format!(
-            "{id}: no assets/data; {code_summary}. Java and Mixins need a port."
+            "{id}: no assets/data. Not translated: {reason}. {code_summary}."
         )));
     }
 
@@ -391,6 +730,8 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
     );
     let bridge = if stackable {
         "stackable_bridge".to_owned()
+    } else if let Some((key, _, _)) = preset {
+        key.to_owned()
     } else {
         bridge
     };
@@ -419,9 +760,22 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
     writer
         .start_file("sunrise-mod.toml", zip::write::SimpleFileOptions::default())
         .map_err(io::Error::other)?;
-    if stackable {
-        writer.write_all(
-            br#"id = "stackable_bridge"
+    if stackable || preset.is_some() {
+        let marker = if let Some((_, title, detail)) = preset {
+            writeln!(
+                writer,
+                r#"id = "{bridge}"
+name = "{title}"
+version = "0.1.0"
+description = "Local survival only. {detail} No Java or original settings."
+side = "both"
+api = "0.2"
+capabilities = ["registries"]"#
+            )?;
+            "enabled"
+        } else {
+            writer.write_all(
+                br#"id = "stackable_bridge"
 name = "Stackable Bridge 1024"
 version = "0.3.0"
 description = "Experimental local stacks. Test on a new world. No Java execution."
@@ -429,18 +783,20 @@ side = "both"
 api = "0.2"
 capabilities = ["registries"]
 "#,
-        )?;
+            )?;
+            "stack_rule"
+        };
         // A registry marker follows the world's content selection and never checks disk per tick.
         writer
             .start_file(
-                "data/stackable_bridge/sunrise/item/stack_rule.json",
+                format!("data/{bridge}/sunrise/item/{marker}.json"),
                 zip::write::SimpleFileOptions::default(),
             )
             .map_err(io::Error::other)?;
         writer.write_all(br#"{"template":"minecraft:stick","max_stack_size":1}"#)?;
         writer
             .start_file(
-                "assets/stackable_bridge/items/stack_rule.json",
+                format!("assets/{bridge}/items/{marker}.json"),
                 zip::write::SimpleFileOptions::default(),
             )
             .map_err(io::Error::other)?;
@@ -460,20 +816,31 @@ capabilities = ["registries"]
                         zip::write::SimpleFileOptions::default(),
                     )
                     .map_err(io::Error::other)?;
-                serde_json::to_writer(
-                    &mut writer,
-                    &serde_json::json!({
-                        "template": "minecraft:stick", "max_stack_size": item.stack
-                    }),
-                )
-                .map_err(io::Error::other)?;
+                let mut declaration = serde_json::json!({
+                    "template": "minecraft:stick", "max_stack_size": item.stack
+                });
+                if let Some(rarity) = item.rarity {
+                    declaration["rarity"] = rarity.into();
+                }
+                serde_json::to_writer(&mut writer, &declaration).map_err(io::Error::other)?;
             }
         } else {
+            let namespaces = if recipes.is_empty() {
+                String::new()
+            } else {
+                format!("namespaces = [\"{id}\"]\n")
+            };
             writeln!(
                 writer,
-                "id = \"{bridge}\"\nname = \"{id} (resources only)\"\nversion = \"0.2.0\"\nside = \"both\"\napi = \"0.2\"\ncapabilities = [\"registries\"]\n\n[[jar]]\nid = \"{id}\"\nversion = \"{version}\"\nsha512 = \"{}\"",
+                "id = \"{bridge}\"\nname = \"{id} (resources only)\"\nversion = \"0.2.0\"\nside = \"both\"\napi = \"0.2\"\ncapabilities = [\"registries\"]\n{namespaces}\n[[jar]]\nid = \"{id}\"\nversion = \"{version}\"\nsha512 = \"{}\"",
                 reference.sha512()
             )?;
+        }
+        for (target, json) in recipes {
+            writer
+                .start_file(target, zip::write::SimpleFileOptions::default())
+                .map_err(io::Error::other)?;
+            writer.write_all(&json)?;
         }
     }
     let bytes = writer.finish().map_err(io::Error::other)?.into_inner();
@@ -507,14 +874,16 @@ capabilities = ["registries"]
         kind: Kind::Mod,
         message: if stackable {
             "Stackable Bridge 1024: enable in a new world under Mods & Data Packs".into()
+        } else if let Some((_, title, detail)) = preset {
+            format!("{title}: {detail} Enable in Mods & Data Packs. Local survival only.")
         } else {
             match &translation {
                 Ok(items) => format!(
-                    "{id}: {} plain items translated; {resources} assets/data. Enable in a new world under Mods & Data Packs.",
+                    "{id}: {recipe_summary}{} plain items translated; {resources} assets/data. Enable in a new world under Mods & Data Packs.",
                     items.len()
                 ),
                 Err(reason) => format!(
-                    "{id}: {resources} assets/data files only; {code_summary}. Not translated: {reason}. Options > Mods"
+                    "{id}: {resources} assets/data files only. Not translated: {reason}. {recipe_summary}{code_summary}. Options > Mods"
                 ),
             }
         },
@@ -935,6 +1304,303 @@ mod tests {
     }
 
     #[test]
+    fn legacy_recipe_formats() {
+        let convert = |bytes: &[u8]| {
+            serde_json::from_slice::<serde_json::Value>(&convert_legacy_recipe(bytes).unwrap())
+                .unwrap()
+        };
+        let furnace = convert(
+            br#"{"type":"minecraft:smelting","ingredient":{"item":"minecraft:rotten_flesh"},
+                "result":"minecraft:leather","experience":0.1,"cookingtime":200}"#,
+        );
+        assert_eq!(furnace["ingredient"], "minecraft:rotten_flesh");
+        assert_eq!(furnace["result"]["id"], "minecraft:leather");
+        assert_eq!(furnace["cookingtime"], 200);
+        let craft = convert(
+            br#"{"type":"minecraft:crafting_shapeless","ingredients":[{"tag":"minecraft:wool"}],
+                "result":{"item":"minecraft:string","count":4}}"#,
+        );
+        assert_eq!(craft["ingredients"][0], "#minecraft:wool");
+        assert_eq!(craft["result"]["count"], 4);
+        let shaped = convert(
+            br#"{"type":"minecraft:crafting_shaped","pattern":["XX"," X"],
+                "key":{"X":{"item":"minecraft:stone"}},"result":{"item":"minecraft:stone_button"}}"#,
+        );
+        assert_eq!(shaped["key"]["X"], "minecraft:stone");
+        assert_eq!(shaped["result"]["id"], "minecraft:stone_button");
+    }
+
+    #[test]
+    fn legacy_recipe_refusals() {
+        for name in [
+            "data/demo/recipes/../escape.json",
+            "data/demo/recipe/modern.json",
+            "data/other/recipes/item.json",
+            "data/demo/recipes/.json",
+        ] {
+            assert!(legacy_recipe_target(name, "demo").is_none());
+        }
+        assert!(legacy_recipe_target("data/minecraft/recipes/x.json", "minecraft").is_none());
+        let bad: &[&[u8]] = &[
+            b"{",
+            br#"{"type":"other:smelting","ingredient":{"item":"stone"},"result":"glass"}"#,
+            br#"{"type":"minecraft:smelting","ingredient":{"item":"a","tag":"b"},"result":"c"}"#,
+            br#"{"type":"minecraft:smelting","ingredient":{"item":"a"},"result":"c","conditions":[]}"#,
+            br#"{"type":"minecraft:crafting_shapeless","ingredients":[{"item":"a"}],
+                "result":{"item":"b","count":0}}"#,
+            br#"{"type":"minecraft:crafting_shaped","pattern":["A"],"key":{"B":{"item":"a"}},
+                "result":{"item":"b"}}"#,
+        ];
+        for bytes in bad {
+            assert!(convert_legacy_recipe(bytes).is_none());
+        }
+    }
+
+    #[test]
+    fn fabric_layer_migrates_only_missing_recipes() {
+        use std::io::Read;
+
+        let dir = scratch("legacy-recipes");
+        let jar = dir.join("demo.jar");
+        let places = Places {
+            game: dir.clone(),
+            resources: dir.join("resources"),
+        };
+        let meta = br#"{"schemaVersion":1,"id":"demo","version":"1.0"}"#;
+        let old = br#"{"type":"minecraft:smelting","ingredient":{"item":"minecraft:rotten_flesh"},
+            "result":"minecraft:leather","experience":0.1,"cookingtime":200}"#;
+        let modern = br#"{"type":"minecraft:smelting","ingredient":"minecraft:sand",
+            "result":{"id":"minecraft:glass"},"experience":0.1,"cookingtime":200}"#;
+        zip_of(
+            &jar,
+            &[
+                ("fabric.mod.json", meta),
+                ("data/demo/recipes/food/leather.json", old),
+                ("data/demo/recipes/glass.json", old),
+                ("data/demo/recipe/glass.json", modern),
+                ("data/demo/recipes/bad.json", b"{"),
+            ],
+        );
+        let added = install(&jar, "demo.jar", &places).unwrap();
+        assert!(
+            added
+                .message
+                .contains("Legacy recipes: 1 converted, 1 skipped")
+        );
+        let path = added.path.unwrap();
+        let package = sunrise_mod_package::Package::read(&path).unwrap();
+        assert!(package.manifest.owned_namespaces().any(|ns| ns == "demo"));
+        let mut zip = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+        assert!(zip.by_name("data/demo/recipe/glass.json").is_err());
+        assert!(zip.by_name("data/demo/recipe/bad.json").is_err());
+        let mut json = String::new();
+        zip.by_name("data/demo/recipe/food/leather.json")
+            .unwrap()
+            .read_to_string(&mut json)
+            .unwrap();
+        assert!(json.contains("minecraft:leather"));
+        drop(zip);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn local_presets_are_opt_in_and_exclude_jar_payloads() {
+        for (id, version, group, class, bridge) in [
+            (
+                "hotbarautofill",
+                "1.3.3",
+                "client",
+                "com.draconicvelum.hotbarautofill.HotbarAutoFillMod",
+                "hotbar_fill_bridge",
+            ),
+            (
+                "veinminer",
+                "2.14.1+26.3",
+                "main",
+                "de.miraculixx.veinminer.Veinminer",
+                "vein_miner_bridge",
+            ),
+            (
+                "harvest_with_ease",
+                "9.4.0",
+                "main",
+                "it.crystalnest.harvest_with_ease.ModLoader",
+                "harvest_ease_bridge",
+            ),
+            (
+                "stimber",
+                "2.1.0+26.3",
+                "main",
+                "stimber.mycf.TimberServer",
+                "timber_bridge",
+            ),
+            (
+                "simpleautotool",
+                "1.1.0+mc26.3",
+                "client",
+                "example.SimpleAutoToolClient",
+                "auto_tool_bridge",
+            ),
+        ] {
+            let dir = scratch(bridge);
+            let jar = dir.join("mod.jar");
+            let places = Places {
+                game: dir.clone(),
+                resources: dir.join("resources"),
+            };
+            let meta = serde_json::json!({
+                "schemaVersion": 1, "id": id, "version": version,
+                "entrypoints": {(group): [class]}
+            });
+            let path = format!("{}.class", class.replace('.', "/"));
+            zip_of(
+                &jar,
+                &[
+                    ("fabric.mod.json", meta.to_string().as_bytes()),
+                    (&path, fabric_item_bridge::PROBE_CLASS),
+                    ("assets/standalone.png", b"icon"),
+                ],
+            );
+            let mut original = zip::ZipArchive::new(File::open(&jar).unwrap()).unwrap();
+            assert!(local_preset(&mut original, &meta, id, "1.3.30").is_none());
+            assert!(local_preset(&mut original, &serde_json::Value::Null, id, version).is_none());
+            let mut other = meta.clone();
+            other["entrypoints"][group] = serde_json::json!(["example.Unrelated"]);
+            assert!(local_preset(&mut original, &other, id, version).is_none());
+            assert!(local_preset(&mut original, &meta, "unknown", version).is_none());
+            let result = install(&jar, "mod.jar", &places).unwrap();
+            assert!(result.message.contains("local subset"));
+            let path = result.path.unwrap();
+            let package = sunrise_mod_package::Package::read(&path).unwrap();
+            assert_eq!(package.manifest.id, bridge);
+            let content =
+                sunrise_mod_package::content::Content::read(&path, &package.manifest).unwrap();
+            assert_eq!(content.items.len(), 1);
+            assert_eq!(content.items[0].id, format!("{bridge}:enabled"));
+            assert_eq!(
+                zip::ZipArchive::new(File::open(path).unwrap())
+                    .unwrap()
+                    .len(),
+                3
+            );
+            drop(original);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn fabric_entrypoint_rejects_active_or_malformed_integrations() {
+        use serde_json::json;
+        let base = json!({"entrypoints": {"main": ["bridgeprobe.Probe"]}});
+        let check = |meta, names: &[String]| fabric_item_entrypoint(&meta, names, "jar_probe");
+        for (key, value, reason) in [
+            ("mixins", json!(["mod.json"]), "unsupported mixins"),
+            ("mixins", json!({}), "unsupported mixins"),
+            ("jars", json!([{"file": "x.jar"}]), "nested JAR"),
+            ("jars", json!(null), "nested JAR"),
+            (
+                "accessWidener",
+                json!("example.accesswidener"),
+                "unsupported access widener",
+            ),
+            (
+                "languageAdapters",
+                json!({"kotlin": "custom.Adapter"}),
+                "unsupported language adapters",
+            ),
+            (
+                "languageAdapters",
+                json!([]),
+                "unsupported language adapters",
+            ),
+            (
+                "depends",
+                json!({"external-mod": "*"}),
+                "unsupported Fabric dependency",
+            ),
+            (
+                "environment",
+                json!("client"),
+                "unsupported Fabric environment",
+            ),
+        ] {
+            let mut meta = base.clone();
+            meta[key] = value;
+            assert_eq!(check(meta, &[]), Err(reason), "{key}");
+        }
+        for (name, reason) in [
+            ("undeclared.jar", "nested JAR"),
+            ("META-INF/services/Example", "unsupported Java services"),
+            (
+                "data/jar_probe/sunrise/item/x.json",
+                "conflicting Sunrise content",
+            ),
+        ] {
+            assert_eq!(check(base.clone(), &[name.to_owned()]), Err(reason));
+        }
+        for entry in [
+            json!({"value": "bridgeprobe.Probe", "adapter": "kotlin"}),
+            json!({"value": "bridgeprobe.Probe", "adapter": null}),
+            json!({"value": "bridgeprobe.Probe", "extra": true}),
+            json!({"value": "bridgeprobe.Probe::register"}),
+            json!({"value": "bridgeprobe/Probe"}),
+            json!({"value": "java.lang.Object"}),
+            json!({"value": 123}),
+            json!({"adapter": "default"}),
+        ] {
+            let meta = json!({"entrypoints": {"main": [entry]}});
+            assert!(check(meta, &[]).is_err(), "{entry}");
+        }
+        for other in [json!(["Other"]), json!(null)] {
+            let mut meta = base.clone();
+            meta["entrypoints"]["client"] = other;
+            assert_eq!(check(meta, &[]), Err("multiple entrypoints"));
+        }
+    }
+
+    #[test]
+    fn fabric_layer_checks_the_adapter_before_translating_any_item() {
+        use serde_json::json;
+        let name = "bridgeprobe.Probe";
+        let model = br#"{"model":{"type":"minecraft:model","model":"minecraft:item/stick"}}"#;
+        for (entry, accepted) in [
+            (json!({"value": name}), true),
+            (json!({"adapter": "default", "value": name}), true),
+            (json!({"adapter": "other", "value": name}), false),
+        ] {
+            let dir = scratch("fabric-adapter");
+            let jar = dir.join("probe.jar");
+            let meta = json!({
+                "schemaVersion": 1, "id": "jar_probe", "version": "1.0",
+                "entrypoints": {"main": [entry], "client": []},
+                "mixins": [], "jars": [], "languageAdapters": {}
+            });
+            zip_of(
+                &jar,
+                &[
+                    ("fabric.mod.json", meta.to_string().as_bytes()),
+                    ("bridgeprobe/Probe.class", fabric_item_bridge::PROBE_CLASS),
+                    ("assets/jar_probe/items/cobalt_chip.json", model),
+                    ("assets/jar_probe/items/amber_chip.json", model),
+                ],
+            );
+            let result = fabric_layer(&jar, &dir).unwrap();
+            let path = result.path.unwrap();
+            let package = sunrise_mod_package::Package::read(&path).unwrap();
+            let content =
+                sunrise_mod_package::content::Content::read(&path, &package.manifest).unwrap();
+            if accepted {
+                assert_eq!(content.items.len(), 2, "{}", result.message);
+                assert!(result.message.contains("2 plain items translated"));
+            } else {
+                assert!(content.items.is_empty());
+                assert!(result.message.contains("unsupported entrypoint adapter"));
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn fabric_layer_writes_translated_items() {
         let dir = scratch("fabric-items");
         let jar = dir.join("probe.jar");
@@ -976,18 +1642,123 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn fabric_layer_preserves_explicit_rarity() {
+        check_rarity_probe("Jar-Rarity-Probe-1.0.0.jar", "jar_rarity");
+    }
+
+    #[test]
+    #[ignore]
+    fn fabric_layer_imports_batch_probe_with_give_function() {
+        use std::io::Read;
+        let jar = check_rarity_probe("Jar-Batch-Probe-1.0.0.jar", "jar_batch");
+        let mut zip = zip::ZipArchive::new(File::open(jar).unwrap()).unwrap();
+        let mut commands = String::new();
+        zip.by_name("data/jar_batch/function/teste.mcfunction")
+            .unwrap()
+            .read_to_string(&mut commands)
+            .unwrap();
+        assert_eq!(
+            commands.lines().collect::<Vec<_>>(),
+            [
+                "give @s jar_batch:plain_shard 17",
+                "give @s jar_batch:common_shard 17",
+                "give @s jar_batch:shard 17",
+                "give @s jar_batch:rare_shard 17",
+                "give @s jar_batch:epic_shard 17",
+            ]
+        );
+    }
+
+    fn check_rarity_probe(filename: &str, namespace: &str) -> PathBuf {
+        use sunrise_mod_package::content::{Content, Rarity};
+        let dir = scratch(namespace);
+        let jar = fabric_item_bridge::probe_dir().join(filename);
+        let result = fabric_layer(&jar, &dir).unwrap();
+        assert!(
+            result.message.contains("5 plain items translated"),
+            "{}",
+            result.message
+        );
+        let path = result.path.unwrap();
+        let package = sunrise_mod_package::Package::read(&path).unwrap();
+        let content = Content::read(&path, &package.manifest).unwrap();
+        let mut zip = zip::ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        let expected = [
+            ("plain_shard", None),
+            ("common_shard", Some(Rarity::Common)),
+            ("shard", Some(Rarity::Uncommon)),
+            ("rare_shard", Some(Rarity::Rare)),
+            ("epic_shard", Some(Rarity::Epic)),
+        ];
+        assert_eq!(content.items.len(), expected.len());
+        for (name, rarity) in expected {
+            let id = format!("{namespace}:{name}");
+            let item = content.items.iter().find(|i| i.id == id).unwrap();
+            assert_eq!(item.max_stack_size, Some(16), "{name}");
+            assert_eq!(item.rarity, rarity, "{name}");
+            // None also deserializes from null. Require the key to be absent.
+            let file = zip
+                .by_name(&format!("data/{namespace}/sunrise/item/{name}.json"))
+                .unwrap();
+            let fields: serde_json::Value = serde_json::from_reader(file).unwrap();
+            assert_eq!(fields.get("rarity").is_some(), rarity.is_some(), "{name}");
+        }
+        drop(zip);
+        fs::remove_dir_all(dir).unwrap();
+        jar
+    }
+
+    #[test]
+    #[ignore]
+    fn fabric_layer_drops_all_items_on_second_rarity_error() {
+        let dir = scratch("fabric-rarity-invalid");
+        let jar = dir.join("invalid.jar");
+        let class = fs::read(fabric_item_bridge::probe_dir().join("InvalidSecond.class")).unwrap();
+        let meta = br#"{"schemaVersion":1,"id":"jar_rarity","version":"1.0","entrypoints":{"main":["bridgeprobe.InvalidSecond"]}}"#;
+        let model = br#"{"model":{"type":"minecraft:model","model":"minecraft:item/stick"}}"#;
+        zip_of(
+            &jar,
+            &[
+                ("fabric.mod.json", meta),
+                ("bridgeprobe/InvalidSecond.class", &class),
+                ("assets/jar_rarity/items/shard.json", model),
+                ("assets/jar_rarity/items/invalid.json", model),
+            ],
+        );
+        let result = fabric_layer(&jar, &dir).unwrap();
+        assert!(
+            result
+                .message
+                .contains("Not translated: duplicate item rarity"),
+            "{}",
+            result.message
+        );
+        let path = result.path.unwrap();
+        let zip = zip::ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        assert!(
+            zip.file_names()
+                .all(|n| !n.unwrap().starts_with("data/jar_rarity/sunrise/item/"))
+        );
+        drop(zip);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore]
     fn fabric_layer_imports_multi_class_probe() {
-        // Reuse the generated javac fixture (tools/make_fabric_probe.py).
-        let Ok(probe_dir) = std::env::var("FABRIC_PROBE_CLASSES") else {
-            return;
-        };
-        let jar = Path::new(&probe_dir).join("Jar-MultiClass-Probe-1.0.0.jar");
+        check_library_probe("Jar-MultiClass-Probe-1.0.0.jar", "jar_multi_probe");
+        check_library_probe("Jar-Nested-Probe-1.0.0.jar", "jar_nested_probe");
+    }
+
+    fn check_library_probe(filename: &str, namespace: &str) {
+        let jar = fabric_item_bridge::probe_dir().join(filename);
         let dir = scratch("fabric-multiclass");
         let places = Places {
             game: dir.clone(),
             resources: dir.join("resources"),
         };
-        let result = install(&jar, "Jar-MultiClass-Probe-1.0.0.jar", &places).unwrap();
+        let result = install(&jar, filename, &places).unwrap();
         assert!(
             result.message.contains("4 plain items translated"),
             "{}",
@@ -1009,7 +1780,7 @@ mod tests {
                 content
                     .items
                     .iter()
-                    .any(|item| item.id == format!("jar_multi_probe:{name}")
+                    .any(|item| item.id == format!("{namespace}:{name}")
                         && item.max_stack_size == Some(count))
             );
         }
@@ -1026,7 +1797,8 @@ mod tests {
             resources: dir.join("resources"),
         };
         zip_of(&jar, &[("fabric.mod.json", meta), ("Demo.class", b"test")]);
-        assert!(install(&jar, "test.jar", &places).is_err());
+        let error = install(&jar, "test.jar", &places).unwrap_err();
+        assert!(error.contains("Not translated: no entrypoint"), "{error}");
         assert!(!dir.join("sunrise-mods").exists());
         zip_of(
             &jar,

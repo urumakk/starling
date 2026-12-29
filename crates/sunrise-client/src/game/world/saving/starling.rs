@@ -50,13 +50,17 @@ impl Game<'_> {
                 if !self.is_published() {
                     server.set_paused(true);
                 }
-                server.tell(super::super::owner_link::OwnerRequest::SaveForBackground);
+                if !server.tell(super::super::owner_link::OwnerRequest::SaveForBackground) {
+                    log::warn!("Sunrise: failed to request background save: server channel closed");
+                }
             } else if self.remote.is_none() {
                 log::info!("Sunrise: saving the world, the game left the screen");
                 let started = Instant::now();
                 match self.save_game_with(false) {
                     Ok(()) => log_when_written(vec![self.save.clone()], started),
-                    Err(e) => log::warn!("Sunrise: failed to save the world: {e}"),
+                    Err(e) => {
+                        log::warn!("Sunrise: failed to save the world: {e} [background local]")
+                    }
                 }
             }
         }
@@ -72,7 +76,7 @@ impl Game<'_> {
                 saves.push(self.save.clone());
                 log_when_written(saves, started);
             }
-            Err(e) => log::warn!("Sunrise: failed to save the world: {e}"),
+            Err(e) => log::warn!("Sunrise: failed to save the world: {e} [background server]"),
         }
     }
 }
@@ -92,7 +96,7 @@ pub(super) fn log_when_written(
                     "Sunrise: the world is saved ({:.2} s)",
                     started.elapsed().as_secs_f32()
                 ),
-                Err(e) => log::warn!("Sunrise: failed to save the world: {e}"),
+                Err(e) => log::warn!("Sunrise: failed to save the world: {e} [background flush]"),
             }
             sunrise_client::logging::flush();
         });

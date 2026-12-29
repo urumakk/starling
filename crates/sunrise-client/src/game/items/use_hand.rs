@@ -1,6 +1,91 @@
 use super::*;
 
+/// Only one-block vanilla crops whose default state is the seedling.
+fn mature_crop(block: &str, age: &str) -> Option<(&'static str, &'static str)> {
+    let seed = match (block, age) {
+        ("minecraft:wheat", "7") => "minecraft:wheat_seeds",
+        ("minecraft:carrots", "7") => "minecraft:carrot",
+        ("minecraft:potatoes", "7") => "minecraft:potato",
+        ("minecraft:beetroots", "3") => "minecraft:beetroot_seeds",
+        ("minecraft:nether_wart", "3") => {
+            return Some(("minecraft:nether_wart", "minecraft:soul_sand"));
+        }
+        _ => return None,
+    };
+    Some((seed, "minecraft:farmland"))
+}
+
+/// Pay only from fresh drops, and only after the seedling was placed.
+fn spend_seed(drops: &mut Vec<ItemStack>, seed: &str, plant: impl FnOnce() -> bool) {
+    let Some(index) = drops.iter().position(|s| s.count > 0 && &*s.item == seed) else {
+        return;
+    };
+    if plant() {
+        drops[index].count -= 1;
+        if drops[index].count == 0 {
+            drops.remove(index);
+        }
+    }
+}
+
 impl Game<'_> {
+    fn harvest_mature_crop(&mut self, pos: [i32; 3]) -> Result<bool> {
+        if !self.local_survival_turn()
+            || !self.active_player_breaks.is_empty()
+            || self
+                .res
+                .items()
+                .get("harvest_ease_bridge:enabled")
+                .is_none()
+            || self.world.carrier_fences.locks_cell(&pos)
+        {
+            return Ok(false);
+        }
+        let [x, y, z] = pos;
+        let registry = self.pack.assets.registry;
+        let Some(block) = registry.state(self.world.block(x, y, z)) else {
+            return Ok(false);
+        };
+        let Some((seed, soil)) = block
+            .properties
+            .get("age")
+            .and_then(|age| mature_crop(&block.name, age))
+        else {
+            return Ok(false);
+        };
+        let Some(young) = registry.default_state(&block.name) else {
+            return Ok(false);
+        };
+        if y <= self.world.shape.min_y
+            || &*self.res.facts().get(self.world.block(x, y - 1, z)).name != soil
+            || !registry
+                .state(young)
+                .is_some_and(|s| s.properties.get("age").is_some_and(|v| v == "0"))
+        {
+            return Ok(false);
+        }
+        let mut drops = Vec::new();
+        let dim = self.dim;
+        let removed = self.player_break_block(pos, Some(&mut drops));
+        let mut update = Ok(());
+        if matches!(removed, Ok(true))
+            && self.dim == dim
+            && self.res.facts().is_air(self.world.block(x, y, z))
+            && &*self.res.facts().get(self.world.block(x, y - 1, z)).name == soil
+            && !self.world.carrier_fences.locks_cell(&pos)
+        {
+            spend_seed(&mut drops, seed, || {
+                update = self.level_set(pos, young);
+                self.world.block(x, y, z) == young
+            });
+        }
+        for stack in drops {
+            self.pop_resource(pos, stack);
+        }
+        update?;
+        removed
+    }
+
     /// `Level.playSound(player, ...)`: a guest's client already predicted the
     /// fire-starter sound, so play it locally on the server and forward it to
     /// the other guests without leaving it in the broadcast capture.
@@ -98,6 +183,14 @@ impl Game<'_> {
             }
             let mut chains_sign = false;
             if block_answer.is_none() {
+                if self.hand == Hand::Main
+                    && !hands_full
+                    && !sneaking
+                    && self.harvest_mature_crop(hit.pos)?
+                {
+                    self.swing_arm();
+                    return Ok(true);
+                }
                 // TntBlock.useItemOn belongs to the block phase, before
                 // ItemStack.useOn's adventure can_place_on gate. It reads the
                 // hand as the block phase's listeners left it, as
@@ -940,3 +1033,49 @@ mod adventure_use_on_tests;
 #[cfg(test)]
 #[path = "tests/bow_enchantment_tests.rs"]
 mod bow_enchantment_tests;
+
+#[cfg(test)]
+mod harvest_tests {
+    use super::*;
+
+    #[test]
+    fn harvest_respects_the_final_growth_stage_and_soil() {
+        for (plant, young, ripe, seed) in [
+            ("wheat", "6", "7", "wheat_seeds"),
+            ("carrots", "6", "7", "carrot"),
+            ("potatoes", "6", "7", "potato"),
+            ("beetroots", "2", "3", "beetroot_seeds"),
+            ("nether_wart", "2", "3", "nether_wart"),
+        ] {
+            let block = format!("minecraft:{plant}");
+            assert_eq!(mature_crop(&block, young), None);
+            let (drop, soil) = mature_crop(&block, ripe).unwrap();
+            assert_eq!(drop, format!("minecraft:{seed}"));
+            assert_eq!(
+                soil,
+                if plant == "nether_wart" {
+                    "minecraft:soul_sand"
+                } else {
+                    "minecraft:farmland"
+                }
+            );
+        }
+        assert_eq!(mature_crop("other:wheat", "7"), None);
+        assert_eq!(mature_crop("minecraft:melon_stem", "7"), None);
+    }
+
+    #[test]
+    fn harvest_spends_one_seed_only_on_a_successful_replant() {
+        let seed = "minecraft:wheat_seeds";
+        let wheat = ItemStack::new("minecraft:wheat", 1);
+        let mut drops = vec![wheat.clone()];
+        spend_seed(&mut drops, seed, || panic!());
+        drops.push(ItemStack::new(seed, 2));
+        spend_seed(&mut drops, seed, || false);
+        assert_eq!(drops[1].count, 2);
+        spend_seed(&mut drops, seed, || true);
+        assert_eq!(drops[1].count, 1);
+        spend_seed(&mut drops, seed, || true);
+        assert_eq!(drops, [wheat]);
+    }
+}

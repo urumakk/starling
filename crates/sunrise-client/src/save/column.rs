@@ -455,11 +455,9 @@ pub(super) fn encode_full(
                 .then(|| encode_items(e.slots(), items));
             if let Some(mut canonical) = crate::block_entity_nbt::canonical_with_stack(
                 &saved,
-                &|tag| {
-                    crate::block_entity_nbt::stack(tag)
-                        .and_then(|tag| item_from_nbt(&tag))
-                        .map(|stack| item_to_nbt(&stack, items))
-                },
+                // Use the disk codec directly. The vanilla stack filter would
+                // silently discard extended counts before the save reader runs.
+                &|tag| item_from_nbt(tag).map(|stack| item_to_nbt(&stack, items)),
                 live_items,
             ) {
                 if let Tag::Compound(map) = &mut saved

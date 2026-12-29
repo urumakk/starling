@@ -1,9 +1,13 @@
 //! Snapshot visibility of owners temporarily absent from their resident storage.
 //! Independent of residency producers: a sink holds no Game or entity roster.
+use super::residency::Owner;
+use std::panic::Location;
+use std::sync::LazyLock;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
+use std::time::Instant;
 
 /// Process-wide outstanding entity passes, including unbound owners and parked levels.
 /// Admission is serialized with lending on the game thread.
@@ -13,17 +17,86 @@ pub fn passes_settled() -> bool {
     PASSES.load(Ordering::Relaxed) == 0
 }
 
+// The count alone gates writes. Optional diagnostics are bounded, can miss
+// overlapping passes and never retain world data or a reference to an owner.
+static TRACE: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("STARLING_TRACE_ENTITY_PASSES").is_some_and(|v| v == "1"));
+const SLOTS: usize = 16;
+static ACTIVE: Mutex<[Option<Origin>; SLOTS]> = Mutex::new([None; SLOTS]);
+
+#[derive(Clone, Copy)]
+struct Origin {
+    site: &'static Location<'static>,
+    thread: std::thread::ThreadId,
+    since: Instant,
+    owner: Option<Owner>,
+}
+
+/// Return the refusal from a single admission read, even if another thread
+/// settles during formatting. Samples are best effort, never a second vote.
+pub fn entity_save_refusal() -> Option<String> {
+    let count = PASSES.load(Ordering::Relaxed);
+    if count == 0 {
+        return None;
+    }
+    let mut message = format!("entity pass is lifted; active={count}");
+    if *TRACE {
+        use std::fmt::Write as _;
+        let snapshot = *ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = write!(
+            message,
+            " saver={:?} sampled={}",
+            std::thread::current().id(),
+            snapshot.iter().flatten().count()
+        );
+        for sample in snapshot.iter().flatten() {
+            let file = sample.site.file().rsplit(['/', '\\']).next().unwrap_or("?");
+            let _ = write!(
+                message,
+                " [{file}:{} thread={:?} age_ms={} owner={:?}]",
+                sample.site.line(),
+                sample.thread,
+                sample.since.elapsed().as_millis(),
+                sample.owner
+            );
+        }
+    }
+    Some(message)
+}
+
 /// Lexical obligation for rows held outside their authoritative storage.
 #[derive(Debug)]
-pub struct PassLease(());
+pub struct PassLease(Option<u8>);
 impl PassLease {
+    #[track_caller]
     pub fn enter() -> Self {
+        Self::enter_for(None)
+    }
+
+    #[track_caller]
+    pub(super) fn enter_for(owner: Option<Owner>) -> Self {
+        let mut lease = Self(None);
         PASSES.fetch_add(1, Ordering::Relaxed);
-        Self(())
+        if *TRACE {
+            let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(index) = active.iter().position(Option::is_none) {
+                active[index] = Some(Origin {
+                    site: Location::caller(),
+                    thread: std::thread::current().id(),
+                    since: Instant::now(),
+                    owner,
+                });
+                lease.0 = Some(index as u8);
+            }
+        }
+        lease
     }
 }
 impl Drop for PassLease {
     fn drop(&mut self) {
+        if let Some(index) = self.0 {
+            ACTIVE.lock().unwrap_or_else(|e| e.into_inner())[usize::from(index)] = None;
+        }
         PASSES.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -41,12 +114,17 @@ impl Visibility {
         Arc::ptr_eq(&self.0, &other.0)
     }
     /// Borrow an owner until this lease drops. Nested borrows are independent.
+    #[track_caller]
     pub fn enter(&self) -> Lease {
+        self.enter_for(None)
+    }
+    #[track_caller]
+    pub(super) fn enter_for(&self, owner: Option<Owner>) -> Lease {
         let epoch = self.0.lock().unwrap();
         epoch.0.fetch_add(1, Ordering::Relaxed);
         Lease {
             epoch: epoch.clone(),
-            _pass: PassLease::enter(),
+            _pass: PassLease::enter_for(owner),
         }
     }
     /// Whether this epoch has no tracked outstanding leases. This describes
@@ -111,6 +189,52 @@ mod tests {
         }
     }
 
+    // Only called in the isolated child. Other tests can hold process-wide passes.
+    fn check_origin_samples() {
+        use crate::join_seq::residency::{Journal, Kind, Owner};
+        let site = line!() + 1;
+        let first = PassLease::enter();
+        let inner = PassLease::enter();
+        let message = entity_save_refusal().unwrap();
+        assert!(message.contains("active=2 "));
+        assert!(message.contains(&format!("visibility.rs:{site} ")));
+        drop(first);
+        let message = entity_save_refusal().unwrap();
+        assert!(message.contains("active=1 "));
+        assert!(!message.contains(&format!("visibility.rs:{site} ")));
+        drop(inner);
+        let many: Vec<_> = (0..SLOTS + 1).map(|_| PassLease::enter()).collect();
+        assert!(
+            entity_save_refusal()
+                .unwrap()
+                .contains(&format!("active={} ", SLOTS + 1))
+        );
+        drop(many);
+        assert_eq!(entity_save_refusal(), None);
+        let mut bound = ResidentList::<Row>::default();
+        bound.bind_visibility(&Visibility::default());
+        bound.bind_residency(
+            &Journal::default(),
+            Owner {
+                dimension: mod_api::DimensionKey::NETHER,
+                kind: Kind::Item,
+            },
+            |r| (1, r.join),
+        );
+        bound.push(row());
+        let site = line!() + 1;
+        let held = bound.lift();
+        let message = std::thread::spawn(entity_save_refusal)
+            .join()
+            .unwrap()
+            .unwrap();
+        assert!(message.contains(&format!("visibility.rs:{site} ")));
+        assert!(message.contains("kind: Item"));
+        assert!(message.contains(&format!("thread={:?}", std::thread::current().id())));
+        bound.restore(held, RestoreOrder::SurvivorsFirst);
+        assert_eq!(entity_save_refusal(), None);
+    }
+
     #[test]
     #[ignore = "daily"]
     fn unbound_passes_block_until_restore_consumption_and_unwind() {
@@ -121,6 +245,7 @@ mod tests {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--include-ignored", "--exact", "join_seq::visibility::tests::unbound_passes_block_until_restore_consumption_and_unwind"])
                 .env(CHILD, "1")
+                .env("STARLING_TRACE_ENTITY_PASSES", "1")
                 .output()
                 .unwrap();
             assert!(
@@ -131,9 +256,17 @@ mod tests {
             return;
         }
         assert!(passes_settled());
+        assert_eq!(entity_save_refusal(), None);
+        check_origin_samples();
         let mut list = JoinList::<Row>::default();
         list.push(row());
+        let lift_site = line!() + 1;
         let mut pass = list.lift();
+        assert!(
+            entity_save_refusal()
+                .unwrap()
+                .contains(&format!("visibility.rs:{lift_site} "))
+        );
         assert!(!passes_settled());
         let owned = pass.take_owned_pass();
         drop(pass);

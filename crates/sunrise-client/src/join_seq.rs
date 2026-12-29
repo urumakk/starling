@@ -237,8 +237,9 @@ impl<T> ResidentSlot<T> {
     pub fn bind_visibility(&mut self, sink: &visibility::Visibility) {
         self.2 = Some(sink.clone());
     }
+    #[track_caller]
     pub fn visibility_lease(&self) -> Option<visibility::Lease> {
-        self.2.as_ref().map(|s| s.enter())
+        Some(self.2.as_ref()?.enter_for(self.1.as_ref().map(|b| b.owner)))
     }
     /// Bind the singleton to its owning dimension and journal.
     pub fn bind_residency(
@@ -410,6 +411,7 @@ impl<T: Joined> ResidentList<T> {
         self.0.bind_visibility(sink);
     }
     /// Lease bare extraction or a caller's held-out copy until its terminal work.
+    #[track_caller]
     pub fn visibility_lease(&self) -> Option<visibility::Lease> {
         self.0.visibility_lease()
     }
@@ -476,6 +478,7 @@ impl<T: Joined> ResidentList<T> {
         self.0.0.iter_mut().for_each(edit);
     }
     /// Take the owners for a pass, leaving a spawn buffer in their place.
+    #[track_caller]
     pub fn lift(&mut self) -> Self {
         Self(self.0.lift())
     }
@@ -524,8 +527,14 @@ impl<T, const DIRECT: bool> JoinList<T, DIRECT> {
     }
     /// Lease a bare extraction or a held-out local copy. `extract` returns T,
     /// so its caller must hold this across put_back OR permanent retirement.
+    #[track_caller]
     pub fn visibility_lease(&self) -> Option<visibility::Lease> {
-        self.3.as_ref().map(|b| b.sink.enter())
+        Some(
+            self.3
+                .as_ref()?
+                .sink
+                .enter_for(self.1.as_ref().map(|b| b.owner)),
+        )
     }
     /// This list's identity and write generation. Any mutable element access or
     /// structural operation invalidates earlier stamps, even if it is a no-op.
@@ -578,12 +587,15 @@ impl<T, const DIRECT: bool> JoinList<T, DIRECT> {
         }
     }
     /// Lift a whole pass, leaving an empty spawn buffer behind.
+    #[track_caller]
     pub fn lift(&mut self) -> Self {
         self.written();
         let mut taken = std::mem::take(self);
         assert!(taken.4.is_none(), "lifting an already owned pass");
         if taken.3.is_none() {
-            taken.4 = Some(visibility::PassLease::enter());
+            taken.4 = Some(visibility::PassLease::enter_for(
+                taken.1.as_ref().map(|b| b.owner),
+            ));
         }
         self.1 = taken.1.clone();
         self.3 = taken
@@ -592,7 +604,7 @@ impl<T, const DIRECT: bool> JoinList<T, DIRECT> {
             .map(|b| visibility::Binding::resident(&b.sink));
         if let Some(binding) = &mut taken.3 {
             assert!(binding.lease.is_none(), "lifting an already owned pass");
-            binding.lease = Some(binding.sink.enter());
+            binding.lease = Some(binding.sink.enter_for(taken.1.as_ref().map(|b| b.owner)));
         }
         if let Some(binding) = &self.1 {
             binding.marker(residency::Change::Lifted);

@@ -287,7 +287,7 @@ impl Journal {
 #[derive(Debug)]
 pub(super) struct Binding<T> {
     journal: Journal,
-    owner: Owner,
+    pub(super) owner: Owner,
     identity: fn(&T) -> (u32, JoinSeq),
     source: Source,
     children: Option<(Kind, u8, fn(&T, u8) -> Option<[i32; 4]>)>,
