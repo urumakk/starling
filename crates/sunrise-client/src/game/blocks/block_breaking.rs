@@ -21,6 +21,40 @@ fn vein_ore(name: &str) -> bool {
         )
 }
 
+// Separate from the six-face, 16-block preset. Keep per-block permissions
+// authoritative: a refused cell cannot serve as a path through a barrier.
+fn visit_crouch<E>(
+    origin: [i32; 3],
+    mut mine: impl FnMut([i32; 3]) -> std::result::Result<bool, E>,
+) -> std::result::Result<(), E> {
+    let mut seen = std::collections::BTreeSet::from([origin]);
+    let mut queue = vec![origin];
+    let mut head = 0;
+    while head < queue.len() {
+        let [x, y, z] = queue[head];
+        head += 1;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let (Some(a), Some(b), Some(c)) =
+                        (x.checked_add(dx), y.checked_add(dy), z.checked_add(dz))
+                    else {
+                        continue;
+                    };
+                    let next = [a, b, c];
+                    if seen.insert(next) && mine(next)? {
+                        queue.push(next);
+                        if queue.len() == 64 {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Expand only through successful breaks. The origin was already mined.
 fn visit_vein<E>(
     origin: [i32; 3],
@@ -140,8 +174,10 @@ impl Game<'_> {
             return self.carrier_break_block(pos);
         };
         let items = self.res.items();
-        let vein =
-            tool.item.ends_with("_pickaxe") && items.get("vein_miner_bridge:enabled").is_some();
+        let legacy = items.get("vein_miner_bridge:enabled").is_some();
+        let crouch = items.get("vein_crouch_bridge:enabled").is_some();
+        // Conflicting presets fall back to a single normal break.
+        let vein = tool.item.ends_with("_pickaxe") && (legacy != crouch);
         let timber = tool.item.ends_with("_axe") && items.get("timber_bridge:enabled").is_some();
         if !vein && !timber {
             return self.carrier_break_block(pos);
@@ -207,6 +243,10 @@ impl Game<'_> {
         };
         match height {
             Some(n) => fell_column(pos, n, mine),
+            None if crouch => {
+                log::debug!("Sunrise: vein_crouch_bridge selected (26 neighbors, limit 64)");
+                visit_crouch(pos, mine)
+            }
             None => visit_vein(pos, mine),
         }
     }
@@ -383,5 +423,48 @@ mod vein_tests {
         .unwrap();
         assert_eq!(count, 16);
         assert_eq!(visit_vein([0; 3], |_| Err("stop")), Err("stop"));
+    }
+
+    #[test]
+    fn crouch_diagonal_chain_and_no_repeats() {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut hits = Vec::new();
+        visit_crouch([0; 3], |p| {
+            assert_ne!(p, [0; 3]);
+            assert!(seen.insert(p));
+            let ok = p == [1; 3] || p == [2; 3];
+            if ok {
+                hits.push(p);
+            }
+            Ok::<_, ()>(ok)
+        })
+        .unwrap();
+        assert_eq!(hits, [[1; 3], [2; 3]]);
+    }
+
+    #[test]
+    fn crouch_cap_includes_origin() {
+        let mut count = 1;
+        visit_crouch([0; 3], |[x, y, z]| {
+            let ok = (1..70).contains(&x) && y == 0 && z == 0;
+            count += usize::from(ok);
+            Ok::<_, ()>(ok)
+        })
+        .unwrap();
+        assert_eq!(count, 64);
+    }
+
+    #[test]
+    fn crouch_refusal_edges_and_error() {
+        for (origin, expected) in [([0; 3], 26), ([i32::MIN; 3], 7), ([i32::MAX; 3], 7)] {
+            let mut n = 0;
+            visit_crouch(origin, |_| {
+                n += 1;
+                Ok::<_, ()>(false)
+            })
+            .unwrap();
+            assert_eq!(n, expected);
+        }
+        assert_eq!(visit_crouch([0; 3], |_| Err("stop")), Err("stop"));
     }
 }

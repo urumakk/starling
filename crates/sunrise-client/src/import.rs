@@ -473,6 +473,27 @@ fn convert_legacy_recipe(bytes: &[u8]) -> Option<Vec<u8>> {
     serde_json::to_vec(&value).ok()
 }
 
+// Modrinth ICn1dVVw. The original class is never executed in the client.
+fn crouch_release(id: &str, version: &str, fingerprint: &str) -> bool {
+    id == "veinminer"
+        && version == "1.0.1+mc26.3"
+        && fingerprint
+            == "bb57c724cc7f7369a31afd887d2ef2e48d6298da12e12c8e05a30e1e99352117ef094f1f72e440c5d9892261d980345640eaa307ece7efbb272f8a85896e0161"
+}
+
+#[test]
+fn crouch_requires_exact_release() {
+    let sha = "bb57c724cc7f7369a31afd887d2ef2e48d6298da12e12c8e05a30e1e99352117ef094f1f72e440c5d9892261d980345640eaa307ece7efbb272f8a85896e0161";
+    assert!(crouch_release("veinminer", "1.0.1+mc26.3", sha));
+    assert!(!crouch_release(
+        "veinminer",
+        "1.0.1+mc26.3",
+        &"0".repeat(128)
+    ));
+    assert!(!crouch_release("veinminer", "2.14.1", sha));
+    assert!(!crouch_release("mr_ore_veinminer", "1.0.1+mc26.3", sha));
+}
+
 /// Identify a local behavior preset, not the publisher or the authenticity of the JAR.
 /// Only built-in behavior is enabled. No classes, assets or data from these JARs run.
 fn local_preset<R: io::Read + io::Seek>(
@@ -675,6 +696,15 @@ fn fabric_layer(path: &Path, game: &Path) -> io::Result<Installed> {
     drop(archive);
     // The adapter is deliberately bound to the tested Fabric release, not its display name.
     let fingerprint = hash(path)?;
+    let preset = if crouch_release(id, version, &fingerprint) {
+        Some((
+            "vein_crouch_bridge",
+            "Vein Miner Crouch (native subset)",
+            "Sneak with a suitable pickaxe. Up to 64 identical vanilla ores including diagonals. Disable the other VeinMiner preset.",
+        ))
+    } else {
+        preset
+    };
     let stackable = id == "stackable"
         && version == "2.1.1"
         && fingerprint
